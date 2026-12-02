@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "../config.h"
+#include "lora_signal.h"
 
 /* Explicit byte encoding: independent of CPU alignment and byte order. */
 #define GW_VERSION 1u
@@ -12,6 +13,14 @@
 #define GW_DATA_MAX (GW_PACKET_MAX-GW_HEADER_SIZE)
 #define GW_RESPONSE_MAX 256u
 #define GW_QUEUE_SIZE 8u
+
+/* ON/PAUSE/RESUME/CORRECTION ACK payload: relay at 0, remaining pause
+   (u64 ms, big endian) at 1..8. Extended ACK adds RssiPkt and SnrPkt. */
+#define GW_ACK_BASE 9u
+#define GW_ACK_SIGNAL (GW_ACK_BASE+2u)
+#if GW_ACK_SIGNAL > GW_DATA_MAX
+#error "Signal ACK exceeds radio payload"
+#endif
 
 enum gw_kind { GW_HELLO=1, GW_REQUEST, GW_RESULT, GW_READY, GW_FETCH,
     GW_PIECE, GW_ON, GW_PAUSE, GW_RESUME, GW_SYNC, GW_CORRECTION, GW_ERROR };

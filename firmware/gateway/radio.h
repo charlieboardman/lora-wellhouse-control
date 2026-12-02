@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "lora_signal.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,7 +21,7 @@ bool rf_transmit(const uint8_t *p,size_t n);
 bool rf_transmit_before(const uint8_t *p,size_t n,uint64_t start_deadline_us);
 /* 1=complete, 0=pending, -1=fault. RX: -2=discarded CRC/header error. */
 int rf_tx_poll(void);
-int rf_rx_poll(uint8_t *p,size_t *n);
+int rf_rx_poll(uint8_t *p,size_t *n,gw_signal *signal);
 uint64_t rf_airtime_us(size_t bytes);
 #ifdef __cplusplus
 }

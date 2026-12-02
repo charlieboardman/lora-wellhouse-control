@@ -161,9 +161,14 @@ int gw_receiver_request(gw_receiver *r, const gw_packet *p, uint64_t rx_us, gw_p
         return error(r, p, o, 3);
     }
     reply(r, p, o, p->kind);
-    o->length = 9;
+    o->length = GW_ACK_BASE;
     o->data[0] = r->on;
     gw_put64(o->data + 1, r->pause_until_ms > now ? r->pause_until_ms - now : 0);
+    if (r->local_signal.known) {
+        o->data[GW_ACK_BASE] = r->local_signal.rssi_raw;
+        o->data[GW_ACK_BASE + 1] = (uint8_t)r->local_signal.snr_qdb;
+        o->length = GW_ACK_SIGNAL;
+    }
     return 1;
 }
 void gw_receiver_serial_done(gw_receiver *r, const uint8_t *frame, size_t n, uint64_t acquired_us,

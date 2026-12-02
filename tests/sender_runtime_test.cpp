@@ -3,6 +3,7 @@
 #include <vector>
 #include "../firmware/gateway/sender.c"
 #include "../firmware/gateway/receiver.c"
+#include "../firmware/sender/status_json.h"
 static unsigned deliveries, controls;
 static uint8_t last_error;
 static bool confirmed;
@@ -40,6 +41,7 @@ static void init(void) {
     last_error = 0;
     gw_sender_init(&s, 123, now);
     gw_receiver_init(&r, 456);
+    r.local_signal = gw_signal_decode(190, 12);
     exchange(next());
     s.sync_pending = false;
 }
@@ -64,7 +66,46 @@ static void serial_response(gw_packet p, bool large, bool lose) {
         assert(gw_sender_reply(&s, &o, now * 1000));
     }
 }
+static void signal_status() {
+    init();
+    char json[700];
+    pump_status_json(json,sizeof(json),&s,now,true);
+    assert(strstr(json,"\"local_rssi_dbm\":null,\"local_snr_db\":null,\"local_signal_age_ms\":null,"
+                       "\"remote_rssi_dbm\":null,\"remote_snr_db\":null,\"remote_signal_age_ms\":null}"));
+
+    // Exercise the production ACK writer, radio framing, and matching sender parser.
+    assert(gw_sender_control(&s,true,99,now));
+    gw_packet p=next(),ack={},decoded={};uint8_t wire[GW_PACKET_MAX];
+    r.local_signal=gw_signal_decode(201,0xff);
+    assert(gw_receiver_request(&r,&p,0,&ack)==1);
+    size_t n=gw_encode(&ack,wire);
+    const uint8_t payload[]={0,0,0,0,0,0,0x36,0xee,0x80,201,0xff}; // OFF, 3600000 ms, -100.5/-0.25
+    assert(n==GW_HEADER_SIZE+sizeof(payload) && !memcmp(wire+GW_HEADER_SIZE,payload,sizeof(payload)));
+    assert(gw_decode(&decoded,wire,n));
+    decoded.length=10;assert(!gw_sender_reply(&s,&decoded,0) && !s.remote_signal.known);
+    decoded.length=12;assert(!gw_sender_reply(&s,&decoded,0) && !controls);
+    decoded.length=11;assert(gw_sender_reply(&s,&decoded,0) && confirmed);
+    assert(s.receiver_pause_until_ms==PAUSE_MS);
+    // Remote observation at uptime zero is known; other replies can have a fresher local sample.
+    now=UINT64_C(4294967297);
+    s.local_signal=gw_signal_decode(255,127);s.local_signal_ms=now-12;
+    int used=pump_status_json(json,sizeof(json),&s,now,true);
+    assert(used>0 && (size_t)used==strlen(json));
+    assert(strstr(json,"\"local_rssi_dbm\":-127.50,\"local_snr_db\":31.75,\"local_signal_age_ms\":12,"
+                       "\"remote_rssi_dbm\":-100.50,\"remote_snr_db\":-0.25,\"remote_signal_age_ms\":4294967297}"));
+
+    assert(gw_sender_control(&s,false,99,now));
+    p=next();assert(gw_receiver_request(&r,&p,now*1000,&ack)==1);
+    n=gw_encode(&ack,wire);assert(n==GW_HEADER_SIZE+11);
+    assert(gw_decode(&decoded,wire,n-2)); // legacy 9-byte ACK
+    assert(gw_sender_reply(&s,&decoded,now*1000) && !s.receiver_on && confirmed && controls==2);
+    assert(s.receiver_pause_until_ms==now);
+    pump_status_json(json,sizeof(json),&s,now,true);
+    assert(strstr(json,"\"local_signal_age_ms\":12,\"remote_rssi_dbm\":null,"
+                       "\"remote_snr_db\":null,\"remote_signal_age_ms\":null}"));
+}
 int main() {
+    signal_status();
     const uint8_t read[] = {1, 3, 0x21, 0, 0, 12}, vendor[] = {1, 0x41};
     gw_packet p, o;
     init();
@@ -228,5 +269,5 @@ int main() {
     assert(!s.on_pending);
     assert(!gw_sender_next(&s, now + 1000, &p));
     puts("PASS sender/receiver execution: priority ON, cached writes, piece retries, session "
-         "resets, queue bounds, time sync, stale replies");
+         "resets, queue bounds, time sync, stale replies, legacy/extended signal ACKs and status JSON");
 }

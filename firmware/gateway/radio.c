@@ -107,7 +107,7 @@ int rf_tx_poll(void) {
     if(!(flags&1))return 0;
     return CMD(0x80,0) && clear_irq() ? 1:-1;
 }
-int rf_rx_poll(uint8_t *p,size_t *n) {
+int rf_rx_poll(uint8_t *p,size_t *n,gw_signal *signal) {
     uint16_t flags=0;if(!irq_read(&flags))return -1;
     if(!flags)return 0;
     if(flags&0x200)return -1;
@@ -117,7 +117,12 @@ int rf_rx_poll(uint8_t *p,size_t *n) {
     *n=rx[2];const uint8_t read[]={0x1e,rx[3]};
     if(!command(read,2,*n+1))return -1;
     memcpy(p,rx+3,*n);
-    return clear_irq() ? 1:-1;
+    const uint8_t status=0x14; /* status byte, RssiPkt, SnrPkt, SignalRssiPkt */
+    if(!command(&status,1,4))return -1;
+    gw_signal sample=gw_signal_decode(rx[2],rx[3]);
+    if(!clear_irq())return -1;
+    *signal=sample;
+    return 1;
 }
 
 bool rf_transmit(const uint8_t *p,size_t n) {return rf_transmit_before(p,n,UINT64_MAX);}

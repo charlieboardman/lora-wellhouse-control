@@ -232,8 +232,10 @@ extern "C" void app_main(void) {
             }
             if (!pending && !receiver.serial_pending) {
                 size_t n = 0;
-                int result = rf_rx_poll(wire, &n);
+                gw_signal signal;
+                int result = rf_rx_poll(wire, &n, &signal);
                 if (result == 1 && gw_decode(&request, wire, n)) {
+                    receiver.local_signal = signal;
                     int action = gw_receiver_request(&receiver, &request, rf_time_us(), &reply);
                     if (action == 1) {
                         pending = true;
@@ -283,9 +285,11 @@ extern "C" void app_main(void) {
         gw_receiver_tick(&receiver, ms());
         outputs(receiver.on);
         if (ms() >= log_ms) {
-            printf("HEALTH ready=%d on=%d serial=%d synced=%d free=%u\n", ready, receiver.on,
+            char rssi[12], snr[12];
+            printf("HEALTH ready=%d on=%d serial=%d synced=%d free=%u rssi_dbm=%s snr_db=%s\n", ready, receiver.on,
                    receiver.serial_pending, receiver.clock.valid,
-                   (unsigned)esp_get_free_heap_size());
+                   (unsigned)esp_get_free_heap_size(), gw_rssi_fmt(receiver.local_signal, rssi),
+                   gw_snr_fmt(receiver.local_signal, snr));
             log_ms = ms() + HEALTH_LOG_MS;
         }
         ESP_ERROR_CHECK(esp_task_wdt_reset());

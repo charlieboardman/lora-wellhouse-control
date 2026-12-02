@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.h"
 #include "clock.h"
+#include "radio_config.h"
 #include "../config.h"
 #ifdef __cplusplus
 extern "C" {
@@ -12,6 +13,18 @@ typedef struct {
     uint64_t queued_ms;
     uint8_t data[GW_DATA_MAX];
 } gw_job;
+enum gw_setting { GW_SENDER_POWER, GW_RECEIVER_POWER, GW_SF };
+enum gw_change { GW_IDLE, GW_LOCAL_QUEUED, GW_LOCAL_TEST, GW_PROPOSING, GW_VERIFYING,
+                 GW_COMMITTING, GW_ACK_UNKNOWN };
+typedef struct {
+    gw_profile active, good, target; /* target is local for a local power change, remote otherwise */
+    gw_radio_report remote;         /* observation, never a prediction */
+    bool observed;
+    enum gw_change change;
+    enum gw_radio_event event;
+    uint32_t id;
+    uint64_t until, observed_ms, last_peer_ms, retry_ms, confirmed_ms, fallback_ms;
+} gw_sender_radio;
 typedef struct {
     uint64_t session;
     uint64_t peer;       /* Current handshake target; zero requires HELLO. */
@@ -43,6 +56,7 @@ typedef struct {
     uint8_t last_unit, last_function, last_error;
     uint64_t last_acquired_us, last_sync_age;
     bool last_result_synced;
+    gw_sender_radio radio;
 } gw_sender;
 /* Implemented by the host/network layer; callbacks occur only from the app loop. */
 void gw_deliver(uint32_t client, uint16_t tcp_id, const uint8_t *data, size_t n, uint8_t error);
@@ -53,6 +67,9 @@ void gw_sender_ntp(gw_sender *s, uint64_t mono_us, uint64_t utc_us);
 uint8_t gw_sender_submit(gw_sender *s, uint32_t client, uint16_t tcp_id, const uint8_t *p, size_t n,
                          uint64_t now);
 bool gw_sender_control(gw_sender *s, bool pause, uint32_t client, uint64_t now);
+/* Returns HTTP status: accepted, invalid, or busy/no receiver observation. */
+int gw_sender_setting(gw_sender *s, enum gw_setting setting, int value, uint64_t now);
+void gw_sender_radio_tick(gw_sender *s,uint64_t now);
 bool gw_sender_next(gw_sender *s, uint64_t now, gw_packet *p);
 void gw_sender_sent(gw_sender *s, uint64_t tx_done_us);
 bool gw_sender_reply(gw_sender *s, const gw_packet *p, uint64_t rx_done_us);

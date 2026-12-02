@@ -13,7 +13,8 @@ static inline int gw_mbap(const uint8_t *p,size_t n,size_t *frame_size) {
     if(p[2] || p[3] || length<2 || length>254)return -1;
     *frame_size=length+6;return n>=*frame_size?1:0;
 }
-enum gw_http_route { HTTP_INCOMPLETE,HTTP_BAD,HTTP_UNKNOWN,HTTP_INDEX,HTTP_PAUSE,HTTP_RESUME,HTTP_STATUS,HTTP_RESULT,HTTP_MODBUS };
+enum gw_http_route { HTTP_INCOMPLETE,HTTP_BAD,HTTP_UNKNOWN,HTTP_INDEX,HTTP_PAUSE,HTTP_RESUME,HTTP_STATUS,HTTP_RESULT,HTTP_MODBUS,
+    HTTP_RADIO,HTTP_SENDER_POWER,HTTP_RECEIVER_POWER,HTTP_SF };
 /* Caller supplies a terminated buffer; byte count excludes its terminator. */
 static inline enum gw_http_route gw_http(const char *p,size_t n) {
     const char *end=strstr(p,"\r\n\r\n");if(!end)return HTTP_INCOMPLETE;
@@ -39,13 +40,30 @@ static inline enum gw_http_route gw_http(const char *p,size_t n) {
         if(p_len==1 && path[0]=='/')return HTTP_INDEX;
         if(p_len==12 && !memcmp(path,"/pump/status",12))return HTTP_STATUS;
         if(p_len==19 && !memcmp(path,"/modbus/last-result",19))return HTTP_RESULT;
+        if(p_len==13 && !memcmp(path,"/radio/status",13))return HTTP_RADIO;
     }
     if(m_len==4 && !memcmp(p,"POST",4)) {
         if(p_len==11 && !memcmp(path,"/pump/pause",11))return HTTP_PAUSE;
         if(p_len==12 && !memcmp(path,"/pump/resume",12))return HTTP_RESUME;
         if(p_len>17 && !memcmp(path,"/modbus/send?pdu=",17))return HTTP_MODBUS;
+        if(p_len>=26 && !memcmp(path,"/radio/sender-power?value=",26))return HTTP_SENDER_POWER;
+        if(p_len>=28 && !memcmp(path,"/radio/receiver-power?value=",28))return HTTP_RECEIVER_POWER;
+        if(p_len>=16 && !memcmp(path,"/radio/sf?value=",16))return HTTP_SF;
     }
     return HTTP_UNKNOWN;
+}
+/* Only called on a routed radio POST. Reject non-decimal suffixes and
+ * oversized numbers before narrowing to the signed power / unsigned SF. */
+static inline bool gw_http_radio_value(const char *request,int *out) {
+    const char *p=strchr(request,'=');
+    if(!p)return false;
+    ++p;
+    bool neg=*p=='-';if(neg || *p=='+')++p;
+    if(*p<'0' || *p>'9')return false;
+    int v=0;
+    while(*p>='0' && *p<='9'){v=v*10+(*p++-'0');if(v>99)return false;}
+    if(*p!=' ')return false;
+    *out=neg?-v:v;return true;
 }
 static inline int gw_hex_nibble(char c) {
     if(c>='0' && c<='9')return c-'0';

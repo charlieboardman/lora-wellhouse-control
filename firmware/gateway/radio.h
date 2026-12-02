@@ -11,7 +11,7 @@ bool rf_busy(void);
 void rf_reset(bool high);
 void rf_delay_us(unsigned us);
 uint64_t rf_time_us(void);
-bool rf_init(void);
+bool rf_init(int sf,int dbm);
 void rf_abort(void);
 bool rf_health(bool receiving);
 bool rf_idle(void);
@@ -21,7 +21,7 @@ bool rf_transmit_before(const uint8_t *p,size_t n,uint64_t start_deadline_us);
 /* 1=complete, 0=pending, -1=fault. RX: -2=discarded CRC/header error. */
 int rf_tx_poll(void);
 int rf_rx_poll(uint8_t *p,size_t *n);
-uint64_t rf_airtime_us(size_t bytes);
+uint64_t rf_airtime_us(unsigned sf,size_t bytes);
 #ifdef __cplusplus
 }
 #endif

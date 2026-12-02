@@ -8,12 +8,15 @@
 #define SAMPLE_INTERVAL_MS UINT64_C(1000)
 #define ON_INTERVAL_MS UINT64_C(30000)
 #define RECEIVER_HOLD_MS UINT64_C(130000)
-#define TX_POWER_DBM 22               // HAT maximum: nominal 158 mW conducted RF output.
+#ifndef TX_POWER_DBM
+#define TX_POWER_DBM 22               // Compiled recovery default (HAT maximum).
+#endif
 #define RF_FREQUENCY_HZ UINT32_C(915000000)
-#define LORA_SF 12u
+#ifndef LORA_SF
+#define LORA_SF 12u                   // Compiled recovery default.
+#endif
 #define LORA_BW_CODE 6u                // 500 kHz (DTS >= 500 kHz for 902-928 MHz)
 #define LORA_CR_CODE 4u                // 4/8
-#define LORA_LDRO 0u                   // Symbol time 8.192 ms (< 16.38 ms threshold)
 #define PREAMBLE_SYMBOLS 8u
 #ifndef GW_LINK_ID
 #if __has_include("../.build/link_id.h")
@@ -30,6 +33,7 @@
 #define SENDER_RADIO_REFRESH_MS UINT64_C(3600000) // Reconfigure after a completed hourly sample/TX.
 #define HEALTH_LOG_MS UINT64_C(60000)
 #define BUSY_TIMEOUT_US UINT64_C(250000)
+/* Fixed SF12 upper bounds for SF7..12, BW500/CR4/8; proof/table in README. */
 #define TX_TIMEOUT_MS 4000u
 #define TX_WAIT_MS UINT64_C(4500)
 #define MAX_INIT_FAILURES 8u
@@ -61,8 +65,8 @@
 #if TX_POWER_DBM < -9 || TX_POWER_DBM > 22
 #error "SX1262 power must be -9 to +22 dBm"
 #endif
-#if LORA_SF != 12 || LORA_BW_CODE != 6 || LORA_CR_CODE != 4 || LORA_LDRO != 0
-#error "Radio changes require matching receiver configuration and airtime/timeout review"
+#if LORA_SF < 7 || LORA_SF > 12 || LORA_BW_CODE != 6 || LORA_CR_CODE != 4
+#error "Use SF7..12; bandwidth (500 kHz) and coding rate (4/8) are fixed"
 #endif
 #if RF_FREQUENCY_HZ < 902000000 || RF_FREQUENCY_HZ > 928000000
 #error "Image calibration in this driver is for the 902-928 MHz band"
@@ -78,3 +82,6 @@
 #define REPLY_WINDOW_MS UINT64_C(7000)
 #define RADIO_GUARD_MS UINT64_C(500)
 #define CLIENT_QUEUE_MS UINT64_C(300000)
+#define RADIO_TRIAL_MS UINT64_C(60000)
+#define RADIO_STATUS_MS UINT64_C(45000)
+#define RADIO_RECOVERY_MS UINT64_C(300000)

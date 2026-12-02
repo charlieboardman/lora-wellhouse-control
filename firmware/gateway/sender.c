@@ -32,6 +32,59 @@ void gw_sender_init(gw_sender *s, uint64_t session, uint64_t now) {
     memset(s, 0, sizeof(*s));
     s->session = session;
     s->next_on_ms = now + ON_INTERVAL_MS;
+    s->radio.active = s->radio.good = gw_defaults;
+    s->radio.last_peer_ms = now;
+}
+int gw_sender_setting(gw_sender *s, enum gw_setting setting, int value, uint64_t now) {
+    gw_sender_radio *r = &s->radio;
+    if (setting < GW_SENDER_POWER || setting > GW_SF ||
+        !(setting == GW_SF ? gw_sf_valid(value) : gw_dbm_valid(value))) return 400;
+    if (r->change != GW_IDLE) return 503;
+    if (setting == GW_SENDER_POWER) {
+        r->target = r->active;
+        r->target.dbm = (int8_t)value;
+        r->change = GW_LOCAL_QUEUED;
+    } else {
+        if (!s->peer || !r->observed || r->remote.phase != GW_STABLE ||
+            r->remote.good.sf != r->good.sf) return 503;
+        r->target = r->remote.good;
+        if (setting == GW_SF) r->target.sf = (uint8_t)value;
+        else r->target.dbm = (int8_t)value;
+        r->change = GW_PROPOSING;
+    }
+    r->id = next_id(s);
+    r->until = now + RADIO_TRIAL_MS;
+    r->retry_ms = now;
+    return 202;
+}
+static void tx_revert(gw_sender *s, enum gw_radio_event event, uint64_t now) {
+    gw_sender_radio *r = &s->radio;
+    r->active = r->good;
+    r->event = event;
+    r->fallback_ms = now;
+    r->change = GW_IDLE;
+    s->peer = 0; /* rediscover actual receiver state, including an ambiguous final ACK */
+}
+void gw_sender_radio_tick(gw_sender *s,uint64_t now) {
+    gw_sender_radio *r = &s->radio;
+    if (s->have_out) return;
+    if (r->change != GW_IDLE && now >= r->until) {
+        tx_revert(s,GW_FALLBACK,now);
+    } else if (r->change == GW_LOCAL_QUEUED) {
+        r->active = r->target;
+        r->change = GW_LOCAL_TEST;
+        r->until = now + RADIO_TRIAL_MS;
+    } else if (r->change == GW_IDLE && !gw_same(r->good,gw_defaults) &&
+               now-r->last_peer_ms >= RADIO_RECOVERY_MS) {
+        r->good = gw_defaults;
+        tx_revert(s,GW_RECOVERY,now);
+    }
+}
+static void tx_confirm(gw_sender_radio *r,uint64_t now) {
+    r->good = r->active;
+    r->change = GW_IDLE;
+    r->event = GW_CONFIRMED;
+    r->confirmed_ms = now;
 }
 void gw_sender_sample(gw_sender *s, bool grounded, uint64_t now) {
     if (s->active && now >= s->active_deadline_ms) {
@@ -135,6 +188,18 @@ bool gw_sender_next(gw_sender *s, uint64_t now, gw_packet *p) {
         if (p->kind == GW_PAUSE) {
             gw_put64(p->data, s->pause_until_ms > now ? s->pause_until_ms - now : 0);
         }
+    } else if (s->radio.change != GW_IDLE && s->radio.change != GW_LOCAL_QUEUED &&
+               s->radio.change != GW_ACK_UNKNOWN && now >= s->radio.retry_ms && now < s->radio.until) {
+        enum gw_change state = s->radio.change;
+        base(s,p,state == GW_PROPOSING ? GW_PROPOSE : state == GW_VERIFYING ? GW_PROBE :
+                 state == GW_COMMITTING ? GW_COMMIT : GW_RADIO_STATUS,s->radio.id);
+        if (p->kind != GW_RADIO_STATUS) {
+            gw_pack_profile(p->data,s->radio.target);
+            p->length = 2;
+        }
+    } else if (s->radio.change == GW_IDLE && now - s->radio.observed_ms >=
+               (s->radio.remote.phase == GW_STABLE ? RADIO_STATUS_MS : RADIO_RETRY_MS)) {
+        base(s,p,GW_RADIO_STATUS,next_id(s));
     } else if (s->correction_pending) {
         base(s, p, GW_CORRECTION, next_id(s));
         gw_put64(p->data, (uint64_t)s->correction);
@@ -183,11 +248,14 @@ void gw_sender_sent(gw_sender *s, uint64_t tx_done_us) {
     }
 }
 bool gw_sender_reply(gw_sender *s, const gw_packet *p, uint64_t rx_done_us) {
+    gw_sender_radio *r = &s->radio;
+    uint64_t now = rx_done_us / 1000;
     if (!s->have_out || p->session != s->session || p->transaction != s->out.transaction) {
         return false;
     }
     if (s->out.kind != GW_HELLO && p->receiver_boot != s->peer) {
         receiver_restarted(s);
+        if (r->change != GW_IDLE) tx_revert(s,GW_FALLBACK,now);
         s->peer = 0;
         s->have_out = false;
         return true;
@@ -196,29 +264,57 @@ bool gw_sender_reply(gw_sender *s, const gw_packet *p, uint64_t rx_done_us) {
         s->have_out = false;
         return true;
     }
-    if (s->out.kind == GW_HELLO) {
-        if (p->kind != GW_HELLO || !p->receiver_boot || p->length) {
+    if (s->out.kind == GW_HELLO || (s->out.kind == GW_RADIO_STATUS && p->kind == GW_RADIO_STATUS)) {
+        gw_radio_report report;
+        if (p->kind != s->out.kind || !p->receiver_boot || p->length != GW_REPORT_SIZE ||
+            !gw_unpack_report(p->data,&report) || report.active.sf != r->active.sf) {
             return false;
         }
+        r->remote = report;
+        r->observed_ms = now;
+        r->observed = true;
         /* peer may have been cleared by a failed priority heartbeat while a
          * Modbus retry was waiting. known_peer survives that reconnect. */
         if (s->known_peer && s->known_peer != p->receiver_boot) {
             receiver_restarted(s);
             s->correction_pending = false;
+            if (r->change != GW_IDLE) tx_revert(s,GW_FALLBACK,now);
         }
         s->known_peer = p->receiver_boot;
         if (s->peer != p->receiver_boot) {
             s->peer = p->receiver_boot;
             s->sync_pending = s->clock.valid;
             s->receiver_clock_synced = false;
-            if (s->pause_until_ms > rx_done_us / 1000 && !s->control_pending) {
+            if (s->pause_until_ms > now && !s->control_pending) {
                 s->control_pending = true;
                 s->control_kind = GW_PAUSE;
                 s->control_client = 0;
                 s->control_id = next_id(s);
-                s->control_deadline_ms = rx_done_us / 1000 + 120000;
+                s->control_deadline_ms = now + 120000;
             }
         }
+        if (r->change == GW_LOCAL_TEST && p->kind == GW_RADIO_STATUS && p->transaction == r->id &&
+            now < r->until) tx_confirm(r,now);
+    } else if (s->out.kind >= GW_PROPOSE && s->out.kind <= GW_COMMIT) {
+        gw_radio_report report;
+        if (p->kind != s->out.kind || p->length != 2+GW_REPORT_SIZE ||
+            memcmp(p->data,s->out.data,2) || !gw_unpack_report(p->data+2,&report) ||
+            now >= r->until || p->transaction != r->id) return false;
+        if (p->kind == GW_PROPOSE && r->change == GW_PROPOSING && report.phase == GW_STAGED &&
+            report.active.sf == r->active.sf) {
+            r->active.sf = r->target.sf;
+            r->change = GW_VERIFYING;
+            r->until = now + RADIO_TRIAL_MS;
+        } else if (p->kind == GW_PROBE && r->change == GW_VERIFYING && report.phase == GW_PROBED &&
+                   gw_same(report.active,r->target)) {
+            r->change = GW_COMMITTING;
+        } else if (p->kind == GW_COMMIT && r->change == GW_COMMITTING && report.phase == GW_STABLE &&
+                   gw_same(report.good,r->target) && gw_same(report.active,r->target)) {
+            tx_confirm(r,now);
+        } else return false;
+        r->remote = report;
+        r->observed = true;
+        r->observed_ms = now;
     } else if (p->kind == GW_ERROR) {
         if (s->out.kind == GW_REQUEST || s->out.kind == GW_FETCH) {
             finish(s, p->length ? p->data[0] : 11);
@@ -314,10 +410,21 @@ bool gw_sender_reply(gw_sender *s, const gw_packet *p, uint64_t rx_done_us) {
         return false;
     }
     s->have_out = false;
+    r->last_peer_ms = now;
     return true;
 }
 void gw_sender_timeout(gw_sender *s, uint64_t now) {
     if (!s->have_out) {
+        return;
+    }
+    if (s->out.kind >= GW_PROPOSE ||
+        (s->out.kind == GW_RADIO_STATUS && s->radio.change == GW_LOCAL_TEST &&
+         s->out.transaction == s->radio.id)) {
+        /* An unheard proposal ACK may already have changed the other radio.
+         * Stay on the good profile. Probes/commits are idempotent on the trial SF. */
+        if (s->out.kind == GW_PROPOSE) s->radio.change = GW_ACK_UNKNOWN;
+        s->radio.retry_ms = now + RADIO_RETRY_MS;
+        s->have_out = false;
         return;
     }
     /* Preserve transaction identity for the single retry. Never overwrite a

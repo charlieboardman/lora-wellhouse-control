@@ -1,4 +1,5 @@
 #include "radio.h"
+#include "radio_config.h"
 #include "../config.h"
 #include <string.h>
 static uint8_t tx[260],rx[260];
@@ -53,7 +54,10 @@ bool rf_health(bool receiving) {
         sync_hi == (uint8_t)(SYNC_WORD >> 8) && sync_lo == (uint8_t)SYNC_WORD;
 }
 
-bool rf_init(void) {
+/* BW500: Tsym in us = 2^SF * 2. Compare without rounding to ms. */
+static unsigned ldro(unsigned sf) { return (2u << sf) >= 16380u; }
+bool rf_init(int sf,int dbm) {
+    if (!gw_sf_valid(sf) || !gw_dbm_valid(dbm)) return false;
     rf_abort(); rf_delay_us(2000);
     rf_reset(true); rf_delay_us(20000);
     const uint32_t frf = (uint32_t)(((uint64_t)RF_FREQUENCY_HZ << 25) / 32000000u);
@@ -66,11 +70,11 @@ bool rf_init(void) {
         CMD(0x8a, 1) &&       // LoRa packet type
         CMD(0x98, 0xe1, 0xe9) && // 902-928 MHz image calibration
         CMD(0x86, (uint8_t)(frf >> 24), (uint8_t)(frf >> 16), (uint8_t)(frf >> 8), (uint8_t)frf) &&
-        CMD(0x8b, LORA_SF, LORA_BW_CODE, LORA_CR_CODE, LORA_LDRO) &&
+        CMD(0x8b, (uint8_t)sf, LORA_BW_CODE, LORA_CR_CODE, (uint8_t)ldro(sf)) &&
         CMD(0x8f, 0, 0) &&
         CMD(0x8c, 0, PREAMBLE_SYMBOLS, 0, 255, 1, 0) && // Explicit header, CRC, normal IQ
         CMD(0x95, 4, 7, 0, 1) && // SX1262 PA configuration
-        CMD(0x8e, (uint8_t)TX_POWER_DBM, 4) && // 200 us ramp
+        CMD(0x8e, (uint8_t)dbm, 4) && // 200 us ramp
         CMD(0x93, 0x20) &&    // Fall back to STDBY_RC after TX.
         CMD(0x08, 0x02, 0x63, 0x02, 0x63, 0, 0, 0, 0) && // TX_DONE / TIMEOUT
         CMD(0x0d, 0x07, 0x40, (uint8_t)(SYNC_WORD >> 8), (uint8_t)SYNC_WORD);
@@ -84,10 +88,13 @@ bool rf_init(void) {
 }
 
 
-uint64_t rf_airtime_us(size_t bytes) {
-    /* SF12/BW500/CR4/8/LDRO=0/explicit header/CRC/preamble8. */
-    unsigned groups=(unsigned)((8*bytes+43)/48);
-    return (UINT64_C(81)+32*groups)*2048;
+uint64_t rf_airtime_us(unsigned sf,size_t bytes) {
+    if (sf<7 || sf>12 || bytes>GW_PACKET_MAX) return 0;
+    /* Explicit header, CRC. Count quarter-symbols to include the 4.25-symbol tail. */
+    int bits=(int)(8*bytes)+44-4*(int)sf;
+    unsigned divisor=4*(sf-2*ldro(sf));
+    unsigned groups=bits>0 ? ((unsigned)bits+divisor-1)/divisor : 0;
+    return (4*(PREAMBLE_SYMBOLS+8)+17+4*(4+LORA_CR_CODE)*groups)*(UINT64_C(1)<<(sf-1));
 }
 bool rf_idle(void) { return CMD(0x80,0) && clear_irq(); }
 bool rf_receive(void) {

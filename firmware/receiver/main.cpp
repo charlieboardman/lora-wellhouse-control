@@ -13,6 +13,8 @@
 #include "esp_random.h"
 #include "esp_rom_sys.h"
 #include "esp_task_wdt.h"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 static constexpr int CS = 14, BUSY = 13, RESET = 12, SCK = 35, MOSI = 36, MISO = 37;
@@ -109,6 +111,23 @@ extern "C" void rf_delay_us(unsigned us) {
     }
 }
 static gw_receiver receiver;
+static nvs_handle_t store;
+static gw_profile load_profile() {
+    uint8_t record[GW_RECORD_SIZE];
+    size_t n = sizeof(record);
+    /* Never erase the entire NVS partition to recover one bad/missing blob. */
+    if (nvs_flash_init() != ESP_OK || nvs_open("radio",NVS_READWRITE,&store) != ESP_OK) {
+        printf("Radio profile NVS unavailable\n");
+        return gw_defaults;
+    }
+    return nvs_get_blob(store,"good",record,&n) == ESP_OK ?
+           gw_record_decode(record,n,GW_ESP) : gw_defaults;
+}
+static bool save_profile(gw_profile good) {
+    uint8_t record[GW_RECORD_SIZE];
+    gw_record_encode(record,GW_ESP,good);
+    return store && nvs_set_blob(store,"good",record,sizeof(record)) == ESP_OK && nvs_commit(store) == ESP_OK;
+}
 static uint8_t serial_frame[GW_RESPONSE_MAX];
 static size_t serial_used;
 static bool serial_overflow;
@@ -196,9 +215,12 @@ extern "C" void app_main(void) {
     uint64_t boot;
     esp_fill_random(&boot, sizeof(boot));
     gw_receiver_init(&receiver, boot | 1);
+    gw_profile saved = load_profile(), tuned = saved;
+    receiver.radio.active = receiver.radio.good = saved;
+    uint64_t save_retry = 0;
     bool ready = false, transmitting = false, pending = false;
     unsigned failures = 0;
-    uint64_t retry_ms = 0, refresh_ms = 0, health_ms = 0, log_ms = 0, tx_deadline = 0;
+    uint64_t retry_ms = 0, refresh_ms = 0, health_ms = 0, log_ms = 0, tx_deadline = 0, reply_after = 0;
     gw_packet request, reply;
     uint8_t wire[GW_PACKET_MAX];
     printf("BOOT " FIRMWARE_VERSION " gateway receiver hold=130s\n");
@@ -206,8 +228,16 @@ extern "C" void app_main(void) {
         uint64_t now = rf_time_us();
         gw_receiver_tick(&receiver, now / 1000);
         outputs(receiver.on);
-        if (!ready && now / 1000 >= retry_ms) {
-            ready = rf_init() && rf_receive();
+        if (!transmitting && !pending && !receiver.serial_pending) {
+            gw_receiver_radio_tick(&receiver,now/1000);
+            if (!gw_same(saved,receiver.radio.good) && now/1000 >= save_retry) {
+                if (save_profile(receiver.radio.good)) saved = receiver.radio.good;
+                else { printf("Radio profile NVS save failed\n"); save_retry = now/1000 + 60000; }
+            }
+        }
+        if ((!ready && now / 1000 >= retry_ms) || (ready && !gw_same(tuned,receiver.radio.active))) {
+            tuned = receiver.radio.active;
+            ready = rf_init(tuned.sf,tuned.dbm) && rf_receive();
             retry_ms = ms() + RADIO_RETRY_MS;
             if (ready) {
                 failures = 0;
@@ -221,6 +251,9 @@ extern "C" void app_main(void) {
             int result = rf_tx_poll();
             if (result == 1) {
                 transmitting = false;
+                gw_receiver_sent(&receiver,&reply,ms());
+                /* Do not consume another packet before applying the ACKed profile. */
+                if (!gw_same(tuned,receiver.radio.active)) continue;
                 ready = rf_receive();
             } else if (result < 0 || now >= tx_deadline) {
                 ready = false;
@@ -234,7 +267,11 @@ extern "C" void app_main(void) {
                 size_t n = 0;
                 int result = rf_rx_poll(wire, &n);
                 if (result == 1 && gw_decode(&request, wire, n)) {
-                    int action = gw_receiver_request(&receiver, &request, rf_time_us(), &reply);
+                    uint64_t rx_done = rf_time_us();
+                    /* At SF7 the preamble lasts only ~2 ms. Give the Pico's
+                     * polling loop time to enter RX before a fast reply. */
+                    reply_after = rx_done + (tuned.sf < 12 ? 20000 : 0);
+                    int action = gw_receiver_request(&receiver, &request, rx_done, &reply);
                     if (action == 1) {
                         pending = true;
                     } else if (action == 2) {
@@ -244,12 +281,12 @@ extern "C" void app_main(void) {
                     ready = false;
                 }
             }
-            if (pending) {
+            if (pending && rf_time_us() >= reply_after) {
                 pending = false;
                 if (rf_time_us() <= receiver.reply_deadline_us) {
                     if (reply.kind == GW_SYNC) {
                         gw_put64(reply.data + 8,
-                                 rf_time_us() + rf_airtime_us(GW_HEADER_SIZE + reply.length));
+                                 rf_time_us() + rf_airtime_us(tuned.sf,GW_HEADER_SIZE + reply.length));
                     }
                     size_t n = gw_encode(&reply, wire);
                     ready = n && rf_transmit_before(wire, n, receiver.reply_deadline_us);
@@ -257,14 +294,14 @@ extern "C" void app_main(void) {
                     tx_deadline = rf_time_us() + TX_WAIT_MS * 1000;
                 }
             }
-            if (ready && !transmitting && !receiver.serial_pending &&
+            if (ready && !transmitting && !pending && !receiver.serial_pending &&
                 ms() - health_ms >= RADIO_HEALTH_MS) {
                 ready = rf_health(true);
                 health_ms = ms();
             }
-            if (ready && !transmitting && !receiver.serial_pending && !receiver.on &&
+            if (ready && !transmitting && !pending && !receiver.serial_pending && !receiver.on &&
                 ms() - refresh_ms >= SENDER_RADIO_REFRESH_MS) {
-                ready = rf_init() && rf_receive();
+                ready = rf_init(tuned.sf,tuned.dbm) && rf_receive();
                 refresh_ms = health_ms = ms();
             }
         }

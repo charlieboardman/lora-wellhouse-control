@@ -9,6 +9,7 @@
 #include "../gateway/radio.h"
 #include "../gateway/sender.h"
 #include "network.h"
+#include "profile_store.h"
 
 static volatile uint64_t event_us;
 static uint64_t take_event_us(void) {
@@ -69,6 +70,9 @@ int main(void) {
     stdio_init_all();
     bool net_ready = network_init();
     gw_sender_init(&sender, get_rand_64() | 1, time_us_64() / 1000);
+    gw_profile saved = gw_record_decode(profile_record,GW_RECORD_SIZE,GW_PICO), tuned = saved;
+    sender.radio.active = sender.radio.good = saved;
+    uint64_t save_retry = 0;
     enum { IDLE, TX, RX } phase = IDLE;
     bool ready = false, led = false;
     unsigned failures = 0;
@@ -89,8 +93,16 @@ int main(void) {
                 led = false;
             }
         }
-        if (!ready && now >= retry_ms) {
-            ready = rf_init();
+        if (phase == IDLE) {
+            gw_sender_radio_tick(&sender,now);
+            if (!gw_same(saved,sender.radio.good) && now >= save_retry) {
+                if (save_profile(sender.radio.good)) saved = sender.radio.good;
+                else { printf("Radio profile flash save failed\n"); save_retry = now + 60000; }
+            }
+        }
+        if ((!ready && now >= retry_ms) || (ready && phase == IDLE && !gw_same(tuned,sender.radio.active))) {
+            tuned = sender.radio.active;
+            ready = rf_init(tuned.sf,tuned.dbm);
             retry_ms = time_us_64() / 1000 + RADIO_RETRY_MS;
             if (ready) {
                 failures = 0;
@@ -163,7 +175,7 @@ int main(void) {
                 health_ms = now;
             }
             if (ready && now - refresh_ms >= SENDER_RADIO_REFRESH_MS) {
-                ready = rf_init();
+                ready = rf_init(tuned.sf,tuned.dbm);
                 refresh_ms = now;
                 health_ms = now;
             }

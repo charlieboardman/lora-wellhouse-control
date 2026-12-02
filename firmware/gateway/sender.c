@@ -2,15 +2,29 @@
 static uint32_t next_id(gw_sender *s) {
     return ++s->sequence;
 }
-/* Invalidate evidence (including a read already on air) when demand or policy changes. */
-static void speed_reset(gw_speed_check *v) {
+static void speed_clear_run(gw_speed_check *v) {
     v->tracking = false;
     v->low_count = 0;
+}
+/* A fresh read already on air can start a new run after the previous evidence expires. */
+static void speed_expire(gw_speed_check *v, uint64_t now) {
+    if (v->tracking && now - v->poll_ms > 3 * v->config.poll_s * 1000u) {
+        speed_clear_run(v);
+    }
+}
+/* Invalidate evidence (including a read already on air) when demand or policy changes. */
+static void speed_reset(gw_speed_check *v) {
+    speed_clear_run(v);
     v->discard = v->inflight;
 }
 bool gw_sender_speed_config(gw_sender *s, const gw_speed_config *c, uint64_t now) {
     if (c->enabled > 1 || !SPEED_CHECK_VALID(c->min_run_s,c->min_centi_hz,c->low_reads,c->poll_s)) {
         return false;
+    }
+    const gw_speed_config *old = &s->speed.config;
+    if (c->enabled == old->enabled && c->min_run_s == old->min_run_s && c->min_centi_hz == old->min_centi_hz &&
+        c->low_reads == old->low_reads && c->poll_s == old->poll_s) {
+        return true;
     }
     s->speed.config = *c;
     speed_reset(&s->speed);
@@ -29,6 +43,7 @@ static void speed_result(gw_sender *s, enum gw_poll_result result, uint8_t error
             result = SPEED_BAD_REPLY;
         }
     }
+    speed_expire(v, now); /* Compare completion times, including time spent awaiting this reply. */
     v->poll_ms = now;
     v->result = result;
     v->error = error;
@@ -103,6 +118,7 @@ void gw_sender_init(gw_sender *s, uint64_t session, uint64_t now) {
     gw_sender_speed_config(s, &config, now);
 }
 void gw_sender_sample(gw_sender *s, bool grounded, uint64_t now) {
+    speed_expire(&s->speed, now);
     if (s->active && now >= s->active_deadline_ms) {
         if (s->retry_pending && (s->retry.kind == GW_REQUEST || s->retry.kind == GW_FETCH)) {
             s->retry_pending = false;
@@ -168,13 +184,6 @@ static void base(gw_sender *s, gw_packet *p, uint8_t kind, uint32_t id) {
     p->transaction = id;
 }
 bool gw_sender_next(gw_sender *s, uint64_t now, gw_packet *p) {
-    gw_speed_check *v = &s->speed;
-    const unsigned interval = v->config.poll_s * 1000u;
-    if (v->config.enabled && now >= v->next_ms && (s->active || s->count || s->control_pending)) {
-        /* Skip, don't append a background job behind a client or pending control. */
-        v->next_ms = now + interval;
-        speed_reset(v);
-    }
     if (s->have_out) {
         return false;
     }
@@ -223,16 +232,14 @@ bool gw_sender_next(gw_sender *s, uint64_t now, gw_packet *p) {
         s->sync_pending = false;
         s->sync_revision = s->clock_revision;
     } else {
-        /* Admit and dequeue in the SAME dispatch, strictly after all runnable work.
-         * Leave room for a whole failed exchange before the next heartbeat. */
+        /* Leave a due poll due until an idle dispatch can send it immediately.
+         * Reserve the full exchange budget before the next ON or scheduled sync. */
+        gw_speed_check *v = &s->speed;
+        uint64_t exchange_end = now + TX_WAIT_MS + REPLY_WINDOW_MS + RADIO_GUARD_MS;
         if (!s->active && !s->count && v->config.enabled && s->grounded && now >= s->pause_until_ms &&
-            !s->sync_pending && now >= v->next_ms &&
-            now + TX_WAIT_MS + REPLY_WINDOW_MS + RADIO_GUARD_MS < s->next_on_ms) {
+            (!s->sync_pending || exchange_end < s->sync_retry_ms) && now >= v->next_ms && exchange_end < s->next_on_ms) {
             const uint8_t read[] = {VFD_SLAVE_ADDRESS, 3, 0x21, 0x00, 0, 4};
-            if (now - v->next_ms >= interval) {
-                speed_reset(v); /* A missed interval isn't evidence of continuous operation. */
-            }
-            v->next_ms = now + interval;
+            v->next_ms = now + v->config.poll_s * 1000u;
             v->inflight = !gw_sender_submit(s, 0, 0, read, sizeof(read), now);
             v->discard = false;
         }

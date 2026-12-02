@@ -488,13 +488,23 @@ https://cdn.automationdirect.com/static/manuals/gs30m/ch5.pdf
 The first running sample starts a Pico uptime timer. With the defaults, only
 samples at least 60 s later can count: two successive fault-free RUNNING samples
 strictly below 40.00 Hz issue one normal one-hour pause. At or above threshold
-the streak clears; a non-running state, fault, read failure, skipped interval
-under load, loss of demand or settings change requires fresh run qualification.
+the low streak clears. Only the supervisor's own successful reads count; client
+reads neither advance nor break the streak. A due poll waits for the first idle
+slot. Deferral preserves the run timer and low count unless the gap since the
+last successful supervisor read exceeds three poll intervals (90 s by default).
+A longer gap, non-running state, fault, read failure, loss of demand, receiver
+restart, pause/resume or settings change requires fresh run qualification.
 A drive fault is recorded, never itself a reason to pause. The local pause
 blocks further polls/trips even if the receiver ACK is lost. Resume/expiry
 allows a new episode, with a new run timer. Disabling the check does not resume
-the pump. This is sampled supervision, not continuous feedback or a drive trip:
-heavy traffic or a broken link can postpone detection indefinitely.
+the pump.
+
+For a drive that starts and stays below threshold, with successful reads exactly
+30 s apart, the defaults trip 90 s after the first RUNNING sample (90–120 s
+after the drive starts). If already run-qualified, a new low-speed episode takes
+up to two poll intervals to detect at that cadence. There is no finite worst-case
+detection time: a saturated queue may never leave an idle slot, and repeated
+read failures or gaps over the limit can keep restarting qualification.
 
 Set the sender defaults in firmware/config.h:
   VFD_SLAVE_ADDRESS          1..254 (GS30 P09.00, factory default 1)
@@ -703,9 +713,11 @@ Opening the float or pausing clears a waiting ON.
 
 A speed poll enters the same queue only at idle dispatch and is taken out
 immediately; it never reserves a waiting slot. Active/queued client jobs and
-pending controls skip the poll. ON, clock sync and retries take precedence. A
-poll must fit its TX/reply/guard budget before the next scheduled ON, and gets
-one inline response, no retries or fetches. As with all traffic, a new request
+pending controls defer the poll. ON, clock sync and retries take precedence.
+The poll stays due until there is room for its full TX/reply/guard budget before
+the next ON or scheduled sync retry. The interval starts again at dispatch, so
+there is no catch-up burst. A poll gets one inline response, no retries or
+fetches. As with all traffic, a new request
 arriving after transmission starts must wait for that exchange to finish or
 time out. Internal reads do not replace client /modbus/last-result metadata.
 
@@ -823,8 +835,8 @@ The test command requires no attached hardware and does not flash devices.
   control_test.cpp         Relay hold, duplicate ON, pause expiry, resume, reboot
   sender_runtime_test.cpp  Priority, fetch/retry, cached execution, reboot identity,
                            queue bounds, clock correction, malformed/stale replies
-  speed_check_test.cpp     GS30 decoding, run gate, trip/re-arm, errors, priority,
-                           settings validation and pump status JSON
+  speed_check_test.cpp     GS30 decoding, run gate, trip/re-arm, errors, deferral
+                           under client load, sample gaps, settings and status JSON
   gateway_test.cpp         Packet encoding, CRC, request bounds, pieces, TCP/HTTP
                            parsing and midnight-sync detection
   radio_test.cpp           Actual driver with fake SPI: maximum packets, airtime,

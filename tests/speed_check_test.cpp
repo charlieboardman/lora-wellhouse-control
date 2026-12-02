@@ -156,20 +156,54 @@ int main() {
         assert(!s.speed.inflight && p.data[0]==7 && s.job.tcp_id==i);
         result(30000,answer,sizeof(answer));
     }
-    assert(!gw_sender_next(&s,30000,&p) && s.speed.result==SPEED_NEVER && deliveries==GW_QUEUE_SIZE);
+    assert(s.speed.result==SPEED_NEVER && deliveries==GW_QUEUE_SIZE);
     uint32_t id=s.completed_id;
-    begin_poll(60000);
-    for(unsigned i=0;i<GW_QUEUE_SIZE;i++)assert(!gw_sender_submit(&s,123,i,client,sizeof(client),60001));
-    gw_sender_timeout(&s,60002);
+    begin_poll(30000); // The queue just drained with the check still due.
+    for(unsigned i=0;i<GW_QUEUE_SIZE;i++)assert(!gw_sender_submit(&s,123,i,client,sizeof(client),30001));
+    gw_sender_timeout(&s,30002);
     assert(s.completed_id==id && s.last_unit==7 && !s.retry_pending && deliveries==GW_QUEUE_SIZE);
-    next(60002,GW_REQUEST);assert(p.data[0]==7 && !s.speed.inflight);
+    next(30002,GW_REQUEST);assert(p.data[0]==7 && !s.speed.inflight);
+
+    // Every due time falls inside a client exchange, with another client waiting.
+    // The idle dispatch after BOTH clients must still build a single run/low streak.
+    init();
+    for(unsigned i=0;i<4;i++) {
+        uint64_t due=30000+i*32000;
+        gw_sender_sample(&s,true,due-100);
+        if(s.on_pending){next(due-100,GW_ON);ack(due-100);}
+        for(unsigned j=0;j<2;j++)assert(!gw_sender_submit(&s,123,j,client,sizeof(client),due-100));
+        next(due-100,GW_REQUEST);assert(!s.speed.inflight && s.count==1);
+        result(due+100,answer,sizeof(answer));
+        gw_sender_sample(&s,true,due+100);
+        if(s.on_pending){next(due+100,GW_ON);ack(due+100);}
+        next(due+100,GW_REQUEST);assert(!s.speed.inflight && s.job.tcp_id==1);
+        result(due+2000,answer,sizeof(answer));
+        poll(due+2000);
+        assert(s.control_pending==(i==3));
+        if(i<3)assert(s.speed.run_since_ms==32000 && s.speed.low_count==(i==2?1u:0u));
+    }
+    assert(deliveries==8 && s.speed.trip_count==1 && s.control_kind==GW_PAUSE);
+
+    // The gap is between completed supervisor reads, not due times or dispatches.
+    one_low();assert(configure("enabled=1",179999)); // Reapplying the same setting is not a discontinuity.
+    poll(180000);assert(s.speed.trip_count==1); // Exactly 3 intervals is valid.
+    one_low();begin_poll(180000);measurement(180001,3,3999);
+    assert(!s.control_pending && !s.speed.low_count && s.speed.run_since_ms==180001);
+    one_low();begin_poll(180000);gw_sender_sample(&s,true,180001);
+    assert(!s.speed.tracking && !s.speed.low_count);
+    measurement(180002,3,3999); // An in-flight fresh read can start qualification again.
+    assert(!s.control_pending && s.speed.tracking && s.speed.run_since_ms==180002);
 
     init();gw_sender_sample(&s,true,30000);next(30000,GW_ON);ack(30000);
     gw_sender_ntp(&s,30000000,UINT64_C(1800000000000000));next(30000,GW_SYNC);
     gw_sender_timeout(&s,31000);next(31000,GW_SYNC); // Due sync and its retry both go first.
     init();gw_sender_sample(&s,true,30000);next(30000,GW_ON);ack(30000);
+    gw_sender_ntp(&s,30000000,UINT64_C(1800000000000000));
+    s.sync_retry_ms=31000;assert(!gw_sender_next(&s,30000,&p)); // Don't overlap a scheduled sync.
+    s.sync_retry_ms=90000;begin_poll(30000); // Long backoff leaves this idle slot available.
+    init();gw_sender_sample(&s,true,30000);next(30000,GW_ON);ack(30000);
     assert(!gw_sender_next(&s,50000,&p)); // Too close to the next ON's 60s deadline.
     assert(gw_sender_control(&s,true,123,50000));next(50000,GW_PAUSE);ack(50000);
     assert(!gw_sender_next(&s,51000,&p) && s.speed.result==SPEED_NEVER);
-    puts("PASS GS30 supervision: register decoding, timing, trip/re-arm, faults, errors, idle priority, HTTP settings and status JSON");
+    puts("PASS GS30 supervision: register decoding, trip/re-arm, faults, errors, client deferral, gap expiry, HTTP settings and status JSON");
 }

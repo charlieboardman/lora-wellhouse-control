@@ -138,7 +138,7 @@ static void parse_http(connection *c,gw_sender *s,uint64_t now) {
     enum gw_http_route route=gw_http((char *)c->input,c->used);
     if(route==HTTP_INCOMPLETE)return;
     if(route==HTTP_BAD){http_response(c,400,"{\"error\":\"invalid request\"}");return;}
-    static char json[1320]; /* app loop only; HTTP output copies the finished text */
+    static char json[PUMP_JSON_CAP]; /* app loop only; HTTP output copies the finished text */
     if(route==HTTP_INDEX) {
         http_html(c,WEB_UI_HTML,sizeof(WEB_UI_HTML)-1);
     } else if(route==HTTP_MODBUS) {

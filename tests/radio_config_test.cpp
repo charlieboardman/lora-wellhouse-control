@@ -175,12 +175,18 @@ static void http() {
 }
 int main(int argc,char **) {
     if(argc==2) {
-        char buf[1320];
+        char buf[PUMP_JSON_CAP];printf("%zu\n",sizeof(buf));
         gw_sender_init(&s,123,0);assert(pump_json(buf,sizeof(buf),&s,100,false));puts(buf);
         init();change(GW_RECEIVER_POWER,-9);
+        assert(pump_json(buf,sizeof(buf),&s,now,true));puts(buf);
         assert(gw_sender_setting(&s,GW_SF,7,now)==202);exchange(GW_PROPOSE);exchange(GW_PROBE);
         assert(pump_json(buf,sizeof(buf),&s,now,true));puts(buf);
         assert(!pump_json(buf,64,&s,now,true));
+        exchange(GW_COMMIT);
+        assert(gw_sender_setting(&s,GW_RECEIVER_POWER,8,now)==202);exchange(GW_PROPOSE);exchange(GW_PROBE);
+        assert(pump_json(buf,sizeof(buf),&s,now,true));puts(buf);
+        tick(now+RADIO_TRIAL_MS);exchange(GW_HELLO);
+        assert(pump_json(buf,sizeof(buf),&s,now,true));puts(buf);
         return 0;
     }
     success();failures();invalid_frames();records();http();

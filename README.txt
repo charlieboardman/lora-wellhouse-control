@@ -729,6 +729,20 @@ flash_safe_execute between exchanges. Core 1 remains parked in ROM; the SDK
 masks core 0 interrupts while XIP is unavailable. A future use of core 1 must
 replace the single-core assumption with SDK multicore lockout.
 
+On the 4 MiB Pico 2 W the profile occupies flash offsets 0x3ff000..0x3fffff.
+The sender linker's FLASH region ends at 0x103ff000 (exclusive, XIP address).
+This is a single unpartitioned Pico SDK image: the RP2350 ROM's image-definition
+blocks are in the linked image, not at the end of the chip. The CYW43 Wi-Fi/CLM
+blob is linked read-only data. No sender filesystem or EEPROM uses the sector.
+Picotool converts the ELF to UF2; scripts/upload.py copies that UF2 to BOOTSEL.
+Its flash blocks stop before the reserved sector, so a normal sender upload
+preserves the profile. A chip erase clears it; a changed link ID invalidates it.
+
+The one-time 16 MiB backup is of the ESP32 receiver only. The uploader has no
+full-flash restore step for either board. A manual receiver restore also restores
+NVS as of the snapshot: a pre-feature backup has no profile and the updated
+firmware will start at its compiled defaults.
+
 Identity and duplicate suppression
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -2,6 +2,8 @@
 #include "../gateway/sender.h"
 #include <stdio.h>
 
+enum { PUMP_JSON_CAP = 1320 }; /* Worst-case field widths checked by status_test.py. */
+
 /* Pico's small printf does not require long-long formatting support. */
 static inline const char *u64_fmt(uint64_t v,char buf[21]) {
     char *p=buf+20;*p=0;

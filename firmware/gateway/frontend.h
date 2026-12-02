@@ -13,7 +13,8 @@ static inline int gw_mbap(const uint8_t *p,size_t n,size_t *frame_size) {
     if(p[2] || p[3] || length<2 || length>254)return -1;
     *frame_size=length+6;return n>=*frame_size?1:0;
 }
-enum gw_http_route { HTTP_INCOMPLETE,HTTP_BAD,HTTP_UNKNOWN,HTTP_INDEX,HTTP_PAUSE,HTTP_RESUME,HTTP_STATUS,HTTP_RESULT,HTTP_MODBUS };
+#define GW_SPEED_PATH "/pump/speed-check?"
+enum gw_http_route { HTTP_INCOMPLETE,HTTP_BAD,HTTP_UNKNOWN,HTTP_INDEX,HTTP_PAUSE,HTTP_RESUME,HTTP_STATUS,HTTP_RESULT,HTTP_MODBUS,HTTP_SPEED };
 /* Caller supplies a terminated buffer; byte count excludes its terminator. */
 static inline enum gw_http_route gw_http(const char *p,size_t n) {
     const char *end=strstr(p,"\r\n\r\n");if(!end)return HTTP_INCOMPLETE;
@@ -43,6 +44,7 @@ static inline enum gw_http_route gw_http(const char *p,size_t n) {
     if(m_len==4 && !memcmp(p,"POST",4)) {
         if(p_len==11 && !memcmp(path,"/pump/pause",11))return HTTP_PAUSE;
         if(p_len==12 && !memcmp(path,"/pump/resume",12))return HTTP_RESUME;
+        if(p_len>=sizeof(GW_SPEED_PATH)-1 && !memcmp(path,GW_SPEED_PATH,sizeof(GW_SPEED_PATH)-1))return HTTP_SPEED;
         if(p_len>17 && !memcmp(path,"/modbus/send?pdu=",17))return HTTP_MODBUS;
     }
     return HTTP_UNKNOWN;

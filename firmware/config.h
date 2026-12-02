@@ -74,6 +74,23 @@
 #define SERIAL_RESPONSE_MS UINT64_C(1000)
 #define SERIAL_GAP_MS UINT64_C(20)
 #define PAUSE_MS UINT64_C(3600000)
+
+// Sender-only GS30 supervision. Frequencies are integer hundredths of a Hz.
+#define VFD_SLAVE_ADDRESS 1u           // GS30 P09.00
+#define SPEED_CHECK_ENABLED 1
+#define SPEED_CHECK_MIN_RUN_S 60u
+#define SPEED_CHECK_MIN_CENTI_HZ 4000u
+#define SPEED_CHECK_LOW_READS 2u
+#define SPEED_CHECK_POLL_S 30u
+#define SPEED_CHECK_VALID(run,hz,reads,poll) \
+    ((run)>=1 && (run)<=3600 && (hz)>=1 && (hz)<=60000 && \
+     (reads)>=1 && (reads)<=10 && (poll)>=15 && (poll)<=3600)
+#if VFD_SLAVE_ADDRESS < 1 || VFD_SLAVE_ADDRESS > 254 || \
+    (SPEED_CHECK_ENABLED != 0 && SPEED_CHECK_ENABLED != 1) || \
+    !SPEED_CHECK_VALID(SPEED_CHECK_MIN_RUN_S,SPEED_CHECK_MIN_CENTI_HZ,SPEED_CHECK_LOW_READS,SPEED_CHECK_POLL_S)
+#error "Invalid GS30 speed-check configuration"
+#endif
+
 #define REPLY_START_MS UINT64_C(2000)
 #define REPLY_WINDOW_MS UINT64_C(7000)
 #define RADIO_GUARD_MS UINT64_C(500)

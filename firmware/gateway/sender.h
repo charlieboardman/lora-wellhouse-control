@@ -13,6 +13,19 @@ typedef struct {
     uint8_t data[GW_DATA_MAX];
 } gw_job;
 typedef struct {
+    unsigned enabled, min_run_s, min_centi_hz, low_reads, poll_s;
+} gw_speed_config;
+enum gw_poll_result { SPEED_NEVER, SPEED_OK, SPEED_TIMEOUT, SPEED_READ_ERROR, SPEED_BAD_REPLY, SPEED_EXCEPTION };
+typedef struct {
+    gw_speed_config config;
+    bool inflight, discard, tracking, running;
+    enum gw_poll_result result;
+    uint8_t error, fault, last_fault;
+    uint16_t centi_hz, trip_centi_hz;
+    uint32_t low_count, trip_count;
+    uint64_t next_ms, run_since_ms, poll_ms, trip_ms, fault_ms;
+} gw_speed_check;
+typedef struct {
     uint64_t session;
     uint64_t peer;       /* Current handshake target; zero requires HELLO. */
     uint64_t known_peer; /* Last receiver boot, retained across reconnects. */
@@ -43,12 +56,14 @@ typedef struct {
     uint8_t last_unit, last_function, last_error;
     uint64_t last_acquired_us, last_sync_age;
     bool last_result_synced;
+    gw_speed_check speed;
 } gw_sender;
 /* Implemented by the host/network layer; callbacks occur only from the app loop. */
 void gw_deliver(uint32_t client, uint16_t tcp_id, const uint8_t *data, size_t n, uint8_t error);
 void gw_control_done(uint32_t client, bool confirmed);
 void gw_sender_init(gw_sender *s, uint64_t session, uint64_t now);
 void gw_sender_sample(gw_sender *s, bool grounded, uint64_t now);
+bool gw_sender_speed_config(gw_sender *s, const gw_speed_config *config, uint64_t now);
 void gw_sender_ntp(gw_sender *s, uint64_t mono_us, uint64_t utc_us);
 uint8_t gw_sender_submit(gw_sender *s, uint32_t client, uint16_t tcp_id, const uint8_t *p, size_t n,
                          uint64_t now);

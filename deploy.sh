@@ -130,7 +130,7 @@ PY
 
 echo 'Checking firmware and upload behavior...'
 mkdir -p .build/tests
-for suite in control sender_runtime gateway radio; do
+for suite in control sender_runtime speed_check gateway radio; do
     "$python" -m ziglang c++ -std=c++17 -Wall -Wextra -Werror \
         -DGW_LINK_ID='UINT64_C(0x1)' -fsanitize=undefined "tests/${suite}_test.cpp" \
         -o ".build/tests/${suite}_test"

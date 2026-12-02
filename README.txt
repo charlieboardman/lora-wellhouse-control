@@ -70,9 +70,9 @@ Wi-Fi is needed for client access and Internet time, but not for float-driven
 pump control. A loss of Wi-Fi does not deliberately stop the radio heartbeat.
 A loss of radio renewals eventually opens the receiver's relay.
 
-Modbus addresses select devices on the RS-485 bus; the Pico has no VFD-specific
-register API. Register meanings, scaling, and device limits belong to the device
-manual. Sending a Modbus command does not bypass the float/relay logic, although
+Modbus addresses select devices on the RS-485 bus. Client requests are forwarded
+unchanged; the Pico also uses idle link time for its GS30 speed check (section 5).
+Sending a Modbus command does not bypass the float/relay logic, although
 the command itself can change whatever behavior the addressed device permits.
 
 
@@ -92,6 +92,8 @@ the command itself can change whatever behavior the addressed device permits.
   firmware/sender/main.c        Pico hardware setup and main radio/control loop
   firmware/sender/network.c     Wi-Fi, lwIP TCP/HTTP servers, NTP client
   firmware/sender/network.h     Interface between main loop and network layer
+  firmware/sender/pump_http.h   Pump status JSON and speed-check HTTP settings
+  firmware/sender/web_ui.h      Built-in pump, speed-check and Modbus page
   firmware/sender/lwipopts.h    Network stack configuration and memory limits
 
   firmware/receiver/main.cpp    ESP32 hardware, relay, UART, radio and watchdog
@@ -198,6 +200,7 @@ Most operational settings are in firmware/config.h:
   ON interval                    30 seconds
   Receiver relay hold            130 seconds
   Pause duration                 1 hour
+  GS30 speed check (sender)      Enabled, unit 1, poll every 30 s; see section 5
   RS-485                         9600 baud, 8 data bits, odd parity, 1 stop bit
   Serial response deadline       1 second
   Serial end-of-response gap     20 milliseconds
@@ -444,6 +447,10 @@ Both boards must run the compatible protocol. Update them as a pair when changin
 protocol encoding. A successful upload does not establish that wiring or pump
 behavior is correct.
 
+The GS30 speed check needs only a sender reflash. Keep the installed pair's link
+ID and radio settings. No receiver reflash, protocol or drive parameter change
+is required for this feature.
+
 
 5. Pump behavior and HTTP interface
 ----------------------------------
@@ -463,17 +470,66 @@ is not a guarantee against an arbitrarily long outage. Detected receiver radio
 faults open the relay; the watchdog resets a stalled board. The relay output is
 commanded state, not feedback that the pump physically started or stopped.
 
+GS30 "speed not reached" supervision
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+While the float is grounded and the sender is not paused, the Pico can sample
+the drive in one read-only Modbus transaction (03, four words, 0x2100..0x2103).
+Source: DURApulse GS30 Drive User Manual, ch. 5, "Serial Modbus Status Addresses":
+https://cdn.automationdirect.com/static/manuals/gs30m/ch5.pdf
+
+  0x2100  Low byte nonzero = drive error code. High byte is a warning, not a
+          fault. This fourth word is needed: 0x2101 has no fault bit.
+  0x2101  Bits 1:0: 00 stopped, 01 decelerating, 10 standby, 11 operating.
+          Only 11 counts as RUNNING. Direction, jog and source bits are ignored.
+  0x2102  Frequency command (read across, not used for the decision).
+  0x2103  Actual output frequency in 0.01 Hz, not shaft speed.
+
+The first running sample starts a Pico uptime timer. With the defaults, only
+samples at least 60 s later can count: two successive fault-free RUNNING samples
+strictly below 40.00 Hz issue one normal one-hour pause. At or above threshold
+the low streak clears. Only the supervisor's own successful reads count; client
+reads neither advance nor break the streak. A due poll waits for the first idle
+slot. Deferral preserves the run timer and low count unless the gap since the
+last successful supervisor read exceeds three poll intervals (90 s by default).
+A longer gap, non-running state, fault, read failure, loss of demand, receiver
+restart, pause/resume or settings change requires fresh run qualification.
+A drive fault is recorded, never itself a reason to pause. The local pause
+blocks further polls/trips even if the receiver ACK is lost. Resume/expiry
+allows a new episode, with a new run timer. Disabling the check does not resume
+the pump.
+
+For a drive that starts and stays below threshold, with successful reads exactly
+30 s apart, the defaults trip 90 s after the first RUNNING sample (90–120 s
+after the drive starts). If already run-qualified, a new low-speed episode takes
+up to two poll intervals to detect at that cadence. There is no finite worst-case
+detection time: a saturated queue may never leave an idle slot, and repeated
+read failures or gaps over the limit can keep restarting qualification.
+
+Set the sender defaults in firmware/config.h:
+  VFD_SLAVE_ADDRESS          1..254 (GS30 P09.00, factory default 1)
+  SPEED_CHECK_ENABLED        0 or 1 (default 1)
+  SPEED_CHECK_MIN_RUN_S      1..3600 seconds (60)
+  SPEED_CHECK_MIN_CENTI_HZ   1..60000 hundredths of a Hz (4000)
+  SPEED_CHECK_LOW_READS      1..10 successive eligible reads (2)
+  SPEED_CHECK_POLL_S         15..3600 seconds (30)
+For another drive/register map, disable this GS30-specific check.
+
 HTTP API
 ~~~~~~~~
 
 The Pico listens on port 80. Requests have no body. Opening http://wellhouse-modbus-bridge.local/
 in a browser serves a small built-in page showing live pump/link status,
-pause/resume buttons, and a raw Modbus command sender.
+pause/resume buttons, and a raw Modbus command sender. The VFD speed-check
+card shows the latest sample (including failures), active limits, low count,
+last fault, last trip and trip count. Use the toggle or edit the four limits
+and select Apply thresholds. The page accepts frequency in Hz.
 
   GET  /                         Built-in status and Modbus command page
   POST /pump/pause               Pause for one hour
   POST /pump/resume              End the pause early
   GET  /pump/status              Read local state and last observed receiver state
+  POST /pump/speed-check?...     Change local speed-check settings for this boot
   GET  /modbus/last-result       Read metadata for the last completed gateway operation
   POST /modbus/send?pdu=<hex>    Queue a raw Modbus PDU (unit + func + data) over LoRa
 
@@ -483,6 +539,13 @@ Examples, replacing PICO_IP with the DHCP address:
   curl --max-time 125 -X POST http://PICO_IP/pump/resume
   curl http://PICO_IP/pump/status
   curl http://PICO_IP/modbus/last-result
+  curl -X POST 'http://PICO_IP/pump/speed-check?enabled=0'
+  curl -X POST 'http://PICO_IP/pump/speed-check?enabled=1&min_run_s=60&min_centi_hz=4000&low_reads=2&poll_s=30'
+
+The speed-check endpoint accepts any subset of those five unsigned decimal
+fields (same bounds as config.h), with no body. All are applied together:
+200 {"ok":true} or 400 on an invalid setting. Settings, measurements and events
+are RAM-only. Status reads and setting updates do not initiate a radio read.
 
 Pause immediately suppresses ON at the sender and schedules a priority receiver
 command. The receiver opens the relay when it receives that command. It cannot
@@ -524,6 +587,17 @@ Status fields
   receiver_clock_synced           Whether a receiver clock correction was acknowledged
   receiver_clock_sync_age_ms      Age of that acknowledged correction
   queued                         Waiting Modbus jobs, excluding the active job
+  speed_check                    Sender GS30 supervisor (object, see below)
+
+speed_check reports enabled, unit, min_run_s, min_hz, low_reads and poll_s.
+last_poll_ms is Pico uptime at poll completion (null until first result);
+result is never, ok, timeout, read_error, bad_reply or exception. error_code
+is the gateway/Modbus code when supplied, otherwise zero. running, fault and
+output_hz are null without a successful last poll. low_count is the current
+eligible streak. last_fault retains the last observed fault's time_ms and code;
+last_trip retains time_ms, output_hz and reason ("speed_not_reached"). Event
+times are Pico uptime in ms; both events are null until observed. trip_count
+counts local pause decisions, not radio attempts or confirmations.
 
 Receiver fields are observations, not live polling or physical feedback. In
 particular, a reported ON can have expired since its acknowledgment. Initial zero
@@ -549,9 +623,9 @@ reply, removes its CRC, and restores a TCP response with the client's transactio
 ID. Device exception replies pass through. Vendor-specific functions are forwarded,
 although the client may need a custom decoder.
 
-The gateway does not poll devices in the background, interpret register values,
-or retain a database of readings. One client request produces one bus transaction,
-subject to the duplicate suppression described below.
+Apart from the optional sender GS30 check, there is no background polling or
+register interpretation. One client request produces one bus transaction, subject
+to the duplicate suppression described below.
 
 Python example
 ~~~~~~~~~~~~~~
@@ -636,6 +710,16 @@ retry, clock correction/sync, then active or queued Modbus work. A control retry
 uses the saved-retry path, allowing a pending ON to run first. New Modbus jobs
 are FIFO. ON is a coalesced flag, not an ever-growing list of missed heartbeats.
 Opening the float or pausing clears a waiting ON.
+
+A speed poll enters the same queue only at idle dispatch and is taken out
+immediately; it never reserves a waiting slot. Active/queued client jobs and
+pending controls defer the poll. ON, clock sync and retries take precedence.
+The poll stays due until there is room for its full TX/reply/guard budget before
+the next ON or scheduled sync retry. The interval starts again at dispatch, so
+there is no catch-up burst. A poll gets one inline response, no retries or
+fetches. As with all traffic, a new request
+arriving after transmission starts must wait for that exchange to finish or
+time out. Internal reads do not replace client /modbus/last-result metadata.
 
 Radio timing
 ~~~~~~~~~~~~
@@ -751,6 +835,8 @@ The test command requires no attached hardware and does not flash devices.
   control_test.cpp         Relay hold, duplicate ON, pause expiry, resume, reboot
   sender_runtime_test.cpp  Priority, fetch/retry, cached execution, reboot identity,
                            queue bounds, clock correction, malformed/stale replies
+  speed_check_test.cpp     GS30 decoding, run gate, trip/re-arm, errors, deferral
+                           under client load, sample gaps, settings and status JSON
   gateway_test.cpp         Packet encoding, CRC, request bounds, pieces, TCP/HTTP
                            parsing and midnight-sync detection
   radio_test.cpp           Actual driver with fake SPI: maximum packets, airtime,

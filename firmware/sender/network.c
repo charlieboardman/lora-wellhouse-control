@@ -161,7 +161,8 @@ static void parse_http(connection *c,gw_sender *s,uint64_t now) {
             "{\"float_grounded\":%s,\"receiver_commanded_on\":%s,\"receiver_status_age_ms\":%s,"
             "\"receiver_pause_remaining_ms\":%s,\"last_on_ack_ms\":%s,\"receiver_session\":%s,"
             "\"wifi\":%s,\"pause_remaining_ms\":%s,\"clock_synced\":%s,\"utc_us\":%s,"
-            "\"receiver_clock_synced\":%s,\"receiver_clock_sync_age_ms\":%s,\"clock_sync_age_ms\":%s,\"queued\":%u}",
+            "\"receiver_clock_synced\":%s,\"receiver_clock_sync_age_ms\":%s,\"clock_sync_age_ms\":%s,\"queued\":%u,"
+            "\"radio\":{\"frequency_hz\":%" PRIu32 ",\"sf\":%u,\"bw_hz\":%u}}",
             s->grounded?"true":"false",s->receiver_on?"true":"false",
             u64_fmt(s->receiver_status_ms?now-s->receiver_status_ms:0,b0),
             u64_fmt(s->receiver_pause_until_ms>now?s->receiver_pause_until_ms-now:0,b1),
@@ -169,7 +170,7 @@ static void parse_http(connection *c,gw_sender *s,uint64_t now) {
             u64_fmt(s->pause_until_ms>now?s->pause_until_ms-now:0,b4),s->clock.valid?"true":"false",
             u64_fmt(gw_utc(&s->clock,now*1000),b5),s->receiver_clock_synced?"true":"false",
             u64_fmt(s->receiver_clock_synced?now-s->receiver_clock_sync_ms:0,b6),
-            u64_fmt(s->clock.valid?now-s->clock.synced_ms:0,b7),s->count);
+            u64_fmt(s->clock.valid?now-s->clock.synced_ms:0,b7),s->count,RF_FREQUENCY_HZ,LORA_SF,LORA_BW_HZ);
         http_response(c,200,json);
     } else if(route==HTTP_RESULT) {
         char b0[21],b1[21];

@@ -60,6 +60,8 @@ static const char WEB_UI_HTML[] =
 "['Pause',s.pause_remaining_ms?Math.ceil(s.pause_remaining_ms/1000)+'s':'none'],"
 "['Receiver Session',s.receiver_session||'disconnected'],['Queued Jobs',s.queued],"
 "['Clock Sync',s.clock_synced?(s.receiver_clock_synced?'Pico+ESP32':'Pico only'):'unsynced']];"
+"if(s.radio)items.push(['LoRa Frequency',s.radio.frequency_hz/1e6+' MHz'],"
+"['Spreading Factor','SF'+s.radio.sf],['Bandwidth',s.radio.bw_hz/1000+' kHz']);"
 "$('st').innerHTML=items.map(([k,v])=>'<div class=kv><b>'+k+'</b>'+v+'</div>').join('');}catch(e){$('st').textContent='Error: '+e;}}"
 "async function ctrl(op){$('bPause').disabled=$('bResume').disabled=true;$('ctrlMsg').textContent='Waiting for LoRa ACK...';"
 "try{const r=await fetch('/pump/'+op,{method:'POST'});const j=await r.json();$('ctrlMsg').textContent=JSON.stringify(j);loadStatus();}"

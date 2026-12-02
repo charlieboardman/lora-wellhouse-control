@@ -53,10 +53,14 @@ bool rf_health(bool receiving) {
         sync_hi == (uint8_t)(SYNC_WORD >> 8) && sync_lo == (uint8_t)SYNC_WORD;
 }
 
+static uint32_t rf_pll_steps(uint32_t hz) {
+    const uint32_t xtal_hz = 32000000u;
+    return (uint32_t)((((uint64_t)hz << 25) + xtal_hz / 2) / xtal_hz);
+}
 bool rf_init(void) {
     rf_abort(); rf_delay_us(2000);
     rf_reset(true); rf_delay_us(20000);
-    const uint32_t frf = (uint32_t)(((uint64_t)RF_FREQUENCY_HZ << 25) / 32000000u);
+    const uint32_t frf = rf_pll_steps(RF_FREQUENCY_HZ);
     const uint32_t tcxo_ticks = TCXO_STARTUP_MS * 64u;
     bool ok = CMD(0x80, 0) && // STDBY_RC
         CMD(0x97, TCXO_VOLTAGE_CODE, (uint8_t)(tcxo_ticks >> 16), (uint8_t)(tcxo_ticks >> 8), (uint8_t)tcxo_ticks) &&
@@ -64,7 +68,7 @@ bool rf_init(void) {
         CMD(0x07, 0, 0) &&    // Clear oscillator startup errors before calibration.
         CMD(0x89, 0x7f) &&
         CMD(0x8a, 1) &&       // LoRa packet type
-        CMD(0x98, 0xe1, 0xe9) && // 902-928 MHz image calibration
+        CMD(0x98, RF_IMAGE_CAL_LOW, RF_IMAGE_CAL_HIGH) &&
         CMD(0x86, (uint8_t)(frf >> 24), (uint8_t)(frf >> 16), (uint8_t)(frf >> 8), (uint8_t)frf) &&
         CMD(0x8b, LORA_SF, LORA_BW_CODE, LORA_CR_CODE, LORA_LDRO) &&
         CMD(0x8f, 0, 0) &&

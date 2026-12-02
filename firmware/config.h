@@ -9,7 +9,7 @@
 #define ON_INTERVAL_MS UINT64_C(30000)
 #define RECEIVER_HOLD_MS UINT64_C(130000)
 #define TX_POWER_DBM 22               // HAT maximum: nominal 158 mW conducted RF output.
-#define RF_FREQUENCY_HZ UINT32_C(915000000)
+#define RF_FREQUENCY_HZ UINT32_C(914200000)
 #define LORA_SF 12u
 #define LORA_BW_CODE 6u                // 500 kHz (DTS >= 500 kHz for 902-928 MHz)
 #define LORA_CR_CODE 4u                // 4/8
@@ -64,8 +64,13 @@
 #if LORA_SF != 12 || LORA_BW_CODE != 6 || LORA_CR_CODE != 4 || LORA_LDRO != 0
 #error "Radio changes require matching receiver configuration and airtime/timeout review"
 #endif
-#if RF_FREQUENCY_HZ < 902000000 || RF_FREQUENCY_HZ > 928000000
-#error "Image calibration in this driver is for the 902-928 MHz band"
+#define LORA_BW_HZ 500000u             // SX1262 bandwidth code 6, enforced above.
+#if RF_FREQUENCY_HZ >= 902000000u + LORA_BW_HZ/2 && RF_FREQUENCY_HZ <= 928000000u - LORA_BW_HZ/2
+// SX1262 CalibrateImage parameters for the entire 902-928 MHz band.
+#define RF_IMAGE_CAL_LOW 0xe1u
+#define RF_IMAGE_CAL_HIGH 0xe9u
+#else
+#error "The full LoRa channel must be within the 902-928 MHz image calibration band"
 #endif
 
 #define SERIAL_BAUD 9600u

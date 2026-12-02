@@ -201,10 +201,14 @@ Most operational settings are in firmware/config.h:
   RS-485                         9600 baud, 8 data bits, odd parity, 1 stop bit
   Serial response deadline       1 second
   Serial end-of-response gap     20 milliseconds
-  Radio                          915 MHz, SF12, BW500, CR4/8, LDRO disabled
+  Radio                          914.2 MHz, SF12, BW 500 kHz, CR4/8, LDRO disabled
   Radio preamble / sync word     8 symbols / 0x1424
   Transmit power                 +22 dBm
   Watchdog                       8 seconds on each board
+
+RF_FREQUENCY_HZ sets the channel center for both boards. The certified 500 kHz
+channel spans 913.95-914.45 MHz; the build checks that both edges stay within
+the radio's 902-928 MHz image calibration band.
 
 SERIAL_PARITY uses 0=none, 1=odd, 2=even; SERIAL_STOP_BITS uses 1 or 2. All bus
 devices must use the configured serial settings and have distinct addresses.
@@ -440,9 +444,10 @@ An existing correctly sized backup is reused; this is not a new snapshot on ever
 flash. Preserve it if you need the original firmware. The backup directory is
 ignored by Git and is not an automatic rollback mechanism.
 
-Both boards must run the compatible protocol. Update them as a pair when changing
-protocol encoding. A successful upload does not establish that wiring or pump
-behavior is correct.
+Reflash both boards together for the 914.2 MHz change. Packet encoding is
+unchanged, but a board on the old frequency cannot communicate with one on the
+new channel. Update the boards as a pair when changing protocol encoding, too.
+A successful upload does not establish that wiring or pump behavior is correct.
 
 
 5. Pump behavior and HTTP interface
@@ -467,7 +472,8 @@ HTTP API
 ~~~~~~~~
 
 The Pico listens on port 80. Requests have no body. Opening http://wellhouse-modbus-bridge.local/
-in a browser serves a small built-in page showing live pump/link status,
+in a browser serves a small built-in page showing live pump/link status, the
+configured LoRa frequency, spreading factor and bandwidth (read-only),
 pause/resume buttons, and a raw Modbus command sender.
 
   GET  /                         Built-in status and Modbus command page
@@ -524,6 +530,8 @@ Status fields
   receiver_clock_synced           Whether a receiver clock correction was acknowledged
   receiver_clock_sync_age_ms      Age of that acknowledged correction
   queued                         Waiting Modbus jobs, excluding the active job
+  radio                          Local read-only settings: frequency_hz (channel
+                                 center in Hz), sf (spreading factor), bw_hz (Hz)
 
 Receiver fields are observations, not live polling or physical feedback. In
 particular, a reported ON can have expired since its acknowledgment. Initial zero
@@ -753,8 +761,9 @@ The test command requires no attached hardware and does not flash devices.
                            queue bounds, clock correction, malformed/stale replies
   gateway_test.cpp         Packet encoding, CRC, request bounds, pieces, TCP/HTTP
                            parsing and midnight-sync detection
-  radio_test.cpp           Actual driver with fake SPI: maximum packets, airtime,
-                           nonblocking polls, CRC rejection and BUSY timeout
+  radio_test.cpp           Actual driver with fake SPI: frequency word, image
+                           calibration, maximum packets, airtime, nonblocking
+                           polls, CRC rejection and BUSY timeout
   upload_test.py           Upload identity, backup and artifact safeguards
   interop_host.cpp         Production gateway engines with a simulated RS-485 bus
   interop_test.py          Real PyModbus over loopback TCP to that host simulation

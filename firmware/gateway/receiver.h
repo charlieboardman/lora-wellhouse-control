@@ -10,6 +10,7 @@ typedef struct {
     uint32_t control_id, on_id, modbus_id, clock_id;
     uint8_t control_kind, cache_error;
     bool on, serial_pending;
+    gw_signal local_signal;
     gw_cache cache;
     gw_packet request;
     gw_clock clock;

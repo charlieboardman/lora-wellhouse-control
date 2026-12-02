@@ -124,10 +124,13 @@ int main(void) {
             }
         } else if (ready && phase == RX) {
             size_t n = 0;
-            int result = rf_rx_poll(wire, &n);
+            gw_signal signal;
+            int result = rf_rx_poll(wire, &n, &signal);
             if (result == 1) {
                 uint64_t done = take_event_us();
                 if (gw_decode(&packet, wire, n) && gw_sender_reply(&sender, &packet, done)) {
+                    sender.local_signal = signal;
+                    sender.local_signal_ms = done / 1000;
                     if (!rf_idle()) {
                         fault = true;
                     }
@@ -190,11 +193,14 @@ int main(void) {
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led);
         }
         if (now >= log_ms) {
+            char lr[12], ls[12], rr[12], rs[12];
             printf("HEALTH ready=%d float=%d phase=%d queued=%u peer=%08lx%08lx"
-                   " synced=%d t=%lu\n",
+                   " synced=%d t=%lu local_rssi_dbm=%s local_snr_db=%s remote_rssi_dbm=%s remote_snr_db=%s\n",
                    ready, sender.grounded, phase, sender.count,
                    (unsigned long)(sender.peer >> 32), (unsigned long)sender.peer,
-                   sender.clock.valid, (unsigned long)now);
+                   sender.clock.valid, (unsigned long)now, gw_rssi_fmt(sender.local_signal, lr),
+                   gw_snr_fmt(sender.local_signal, ls), gw_rssi_fmt(sender.remote_signal, rr),
+                   gw_snr_fmt(sender.remote_signal, rs));
             log_ms = now + HEALTH_LOG_MS;
         }
         watchdog_update();

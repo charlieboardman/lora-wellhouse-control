@@ -26,6 +26,7 @@ static void finish(gw_sender *s, uint8_t error) {
 static void receiver_restarted(gw_sender *s) {
     finish(s, 11);
     s->retry_pending = false;
+    s->remote_signal.known = false;
 }
 
 void gw_sender_init(gw_sender *s, uint64_t session, uint64_t now) {
@@ -286,15 +287,15 @@ bool gw_sender_reply(gw_sender *s, const gw_packet *p, uint64_t rx_done_us) {
         }
     } else if (p->kind == s->out.kind && (p->kind == GW_ON || p->kind == GW_PAUSE ||
                                           p->kind == GW_RESUME || p->kind == GW_CORRECTION)) {
-        if (p->length != 9) {
+        if (p->length != GW_ACK_BASE && p->length != GW_ACK_SIGNAL) {
             return false;
         }
-        if (p->length) {
-            s->receiver_on = p->data[0] != 0;
-            s->receiver_status_ms = rx_done_us / 1000;
-        }
-        if (p->length == 9) {
-            s->receiver_pause_until_ms = rx_done_us / 1000 + gw_get64(p->data + 1);
+        s->receiver_on = p->data[0] != 0;
+        s->receiver_status_ms = rx_done_us / 1000;
+        s->receiver_pause_until_ms = s->receiver_status_ms + gw_get64(p->data + 1);
+        s->remote_signal.known = p->length == GW_ACK_SIGNAL;
+        if (s->remote_signal.known) {
+            s->remote_signal = gw_signal_decode(p->data[GW_ACK_BASE], p->data[GW_ACK_BASE + 1]);
         }
         if (p->kind == GW_ON) {
             s->last_on_ack_ms = rx_done_us / 1000;

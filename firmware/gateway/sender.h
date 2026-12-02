@@ -33,6 +33,8 @@ typedef struct {
     uint64_t acquired_us, last_on_ack_ms, receiver_sync_age, receiver_status_ms,
         receiver_pause_until_ms;
     bool result_synced, receiver_on, receiver_clock_synced;
+    gw_signal local_signal, remote_signal;
+    uint64_t local_signal_ms; /* Remote observation arrives at receiver_status_ms. */
     uint64_t receiver_clock_sync_ms;
     gw_clock clock;
     unsigned clock_revision, sync_revision;

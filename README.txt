@@ -216,6 +216,10 @@ identifier, not cryptographic authentication. Frequency, modulation, sync word,
 and protocol version must also agree. See "Making changes" before altering
 radio/timing settings.
 
+LoRa signal reporting is automatic; it needs no configuration or extra radio
+exchanges. Each board's serial HEALTH line shows its last packet RSSI (dBm) and
+SNR (dB). The Pico also logs the last pair reported by the ESP32.
+
 Build tools and caching
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -440,9 +444,9 @@ An existing correctly sized backup is reused; this is not a new snapshot on ever
 flash. Preserve it if you need the original firmware. The backup directory is
 ignored by Git and is not an automatic rollback mechanism.
 
-Both boards must run the compatible protocol. Update them as a pair when changing
-protocol encoding. A successful upload does not establish that wiring or pump
-behavior is correct.
+Reflash both boards together for signal reporting. The new Pico accepts the old
+9-byte status ACK, but an old Pico rejects the new ESP32's 11-byte ACK. A
+successful upload does not establish that wiring or pump behavior is correct.
 
 
 5. Pump behavior and HTTP interface
@@ -467,7 +471,8 @@ HTTP API
 ~~~~~~~~
 
 The Pico listens on port 80. Requests have no body. Opening http://wellhouse-modbus-bridge.local/
-in a browser serves a small built-in page showing live pump/link status,
+in a browser serves a small built-in page showing live pump/link status
+(including RSSI, SNR and time since last observation in each direction),
 pause/resume buttons, and a raw Modbus command sender.
 
   GET  /                         Built-in status and Modbus command page
@@ -524,6 +529,15 @@ Status fields
   receiver_clock_synced           Whether a receiver clock correction was acknowledged
   receiver_clock_sync_age_ms      Age of that acknowledged correction
   queued                         Waiting Modbus jobs, excluding the active job
+  local_rssi_dbm / local_snr_db   LoRa reply as heard by the Pico
+  local_signal_age_ms             Milliseconds since the Pico received that reply
+  remote_rssi_dbm / remote_snr_db LoRa request as heard by the ESP32
+  remote_signal_age_ms            Milliseconds since the Pico received that report
+
+Signal values and ages are JSON numbers, or null when unknown. Local signal
+updates on each accepted reply, including Modbus traffic. Remote signal updates
+only on status ACKs: its age uses Pico uptime, not the receiver clock. A legacy
+status ACK clears the remote reading. The web page refreshes both every 5 seconds.
 
 Receiver fields are observations, not live polling or physical feedback. In
 particular, a reported ON can have expired since its acknowledgment. Initial zero
@@ -673,6 +687,24 @@ The sender remembers the known receiver boot across reconnects. If the receiver
 rebooted while a write's outcome was uncertain, the active request fails rather
 than being silently re-executed against the new receiver session. This protects
 internal retries; it cannot deduplicate a new request made by a client later.
+
+Status ACK payload (protocol version 1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Replies to ON, PAUSE, RESUME and CORRECTION carry the following payload after
+the unchanged 32-byte header. Offsets below are relative to the payload:
+
+  Byte 0      Commanded relay state (0=OFF, 1=ON)
+  Bytes 1-8   Remaining pause in milliseconds (unsigned 64-bit, big endian)
+  Byte 9      SX1262 RssiPkt (unsigned byte; RSSI = -value/2 dBm)
+  Byte 10     SX1262 SnrPkt (signed two's-complement byte; SNR = value/4 dB)
+
+The last two bytes describe reception of the request being acknowledged, even
+on a retry. They come from GetPacketStatus after RX_DONE; RSSI uses RssiPkt,
+not SignalRssiPkt. The payload length distinguishes an 11-byte signal ACK from
+a 9-byte legacy ACK with no signal report. HELLO, clock SYNC, Modbus RESULT,
+READY, PIECE and ERROR replies keep their original layouts. No bytes are added
+to cached Modbus data or passed on to TCP/RTU clients.
 
 Board loops and resources
 ~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -1,5 +1,6 @@
 #include "network.h"
 #include "web_ui.h"
+#include "status.h"
 #include "../gateway/frontend.h"
 #include "pico/stdlib.h"
 #include "pico/cyw43_arch.h"
@@ -31,7 +32,7 @@ typedef struct {
     uint64_t last_ms;
     size_t used,out_used,static_left;
     const uint8_t *static_out;
-    uint8_t input[BUFFER_SIZE],output[BUFFER_SIZE];
+    uint8_t input[BUFFER_SIZE],output[1536]; /* status JSON plus HTTP header */
 } connection;
 static connection clients[CONNECTIONS];
 static struct udp_pcb *ntp;
@@ -87,7 +88,7 @@ static void modbus_response(connection *c,uint16_t id,const uint8_t *p,size_t n,
     output(c,frame,size+6);
 }
 static void http_response(connection *c,unsigned status,const char *json) {
-    char header[200];int n=snprintf(header,sizeof(header),"HTTP/1.1 %u %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",status,status==200?"OK":status==504?"Gateway Timeout":status==503?"Service Unavailable":status==404?"Not Found":"Bad Request",(unsigned)strlen(json));
+    char header[200];int n=snprintf(header,sizeof(header),"HTTP/1.1 %u %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",status,status==200?"OK":status==202?"Accepted":status==504?"Gateway Timeout":status==503?"Service Unavailable":status==404?"Not Found":"Bad Request",(unsigned)strlen(json));
     output(c,header,(size_t)n);if(c->pcb)output(c,json,strlen(json));c->closing=true;c->waiting=c->waiting_modbus=false;
 }
 static void http_html(connection *c,const char *html,size_t len) {
@@ -130,11 +131,6 @@ static void parse_modbus(connection *c,gw_sender *s,uint64_t now) {
         if(c->pcb)consume(c,n+6);
     }
 }
-static const char *u64_fmt(uint64_t v,char buf[21]) {
-    char *p=buf+20;*p=0;
-    do {*--p=(char)('0'+(v%10));v/=10;} while(v);
-    return p;
-}
 static void parse_http(connection *c,gw_sender *s,uint64_t now) {
     if(c->waiting || c->waiting_modbus || c->closing)return;
     if(c->used==sizeof(c->input)){http_response(c,400,"{\"error\":\"headers too large\"}");return;}
@@ -142,7 +138,7 @@ static void parse_http(connection *c,gw_sender *s,uint64_t now) {
     enum gw_http_route route=gw_http((char *)c->input,c->used);
     if(route==HTTP_INCOMPLETE)return;
     if(route==HTTP_BAD){http_response(c,400,"{\"error\":\"invalid request\"}");return;}
-    char json[700];
+    static char json[PUMP_JSON_CAP]; /* app loop only; HTTP output copies the finished text */
     if(route==HTTP_INDEX) {
         http_html(c,WEB_UI_HTML,sizeof(WEB_UI_HTML)-1);
     } else if(route==HTTP_MODBUS) {
@@ -156,21 +152,17 @@ static void parse_http(connection *c,gw_sender *s,uint64_t now) {
         if(!gw_sender_control(s,route==HTTP_PAUSE,token(c),now))http_response(c,503,"{\"error\":\"control pending\"}");
         else c->waiting=true;
     } else if(route==HTTP_STATUS) {
-        char b0[21],b1[21],b2[21],b3[21],b4[21],b5[21],b6[21],b7[21];
-        snprintf(json,sizeof(json),
-            "{\"float_grounded\":%s,\"receiver_commanded_on\":%s,\"receiver_status_age_ms\":%s,"
-            "\"receiver_pause_remaining_ms\":%s,\"last_on_ack_ms\":%s,\"receiver_session\":%s,"
-            "\"wifi\":%s,\"pause_remaining_ms\":%s,\"clock_synced\":%s,\"utc_us\":%s,"
-            "\"receiver_clock_synced\":%s,\"receiver_clock_sync_age_ms\":%s,\"clock_sync_age_ms\":%s,\"queued\":%u}",
-            s->grounded?"true":"false",s->receiver_on?"true":"false",
-            u64_fmt(s->receiver_status_ms?now-s->receiver_status_ms:0,b0),
-            u64_fmt(s->receiver_pause_until_ms>now?s->receiver_pause_until_ms-now:0,b1),
-            u64_fmt(s->last_on_ack_ms,b2),u64_fmt(s->peer,b3),connected?"true":"false",
-            u64_fmt(s->pause_until_ms>now?s->pause_until_ms-now:0,b4),s->clock.valid?"true":"false",
-            u64_fmt(gw_utc(&s->clock,now*1000),b5),s->receiver_clock_synced?"true":"false",
-            u64_fmt(s->receiver_clock_synced?now-s->receiver_clock_sync_ms:0,b6),
-            u64_fmt(s->clock.valid?now-s->clock.synced_ms:0,b7),s->count);
+        if(!pump_json(json,sizeof(json),s,now,connected)){http_response(c,503,"{\"error\":\"status too large\"}");return;}
         http_response(c,200,json);
+    } else if(route==HTTP_RADIO) {
+        radio_json(json,sizeof(json),&s->radio,now);
+        http_response(c,200,json);
+    } else if(route==HTTP_SENDER_POWER || route==HTTP_RECEIVER_POWER || route==HTTP_SF) {
+        int value;
+        int code=gw_http_radio_value((char *)c->input,&value)?
+            gw_sender_setting(s,route==HTTP_SF?GW_SF:route==HTTP_SENDER_POWER?GW_SENDER_POWER:GW_RECEIVER_POWER,value,now):400;
+        http_response(c,code,code==202?"{\"accepted\":true}":code==400?"{\"error\":\"invalid radio value\"}":
+            "{\"error\":\"radio change pending or receiver not ready\"}");
     } else if(route==HTTP_RESULT) {
         char b0[21],b1[21];
         snprintf(json,sizeof(json),

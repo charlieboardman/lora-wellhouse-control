@@ -1,4 +1,26 @@
 #include "receiver.h"
+static void rx_revert(gw_receiver *r, enum gw_radio_event event) {
+    r->radio.active = r->radio.good;
+    r->radio.phase = GW_STABLE;
+    r->radio.event = event;
+}
+void gw_receiver_radio_tick(gw_receiver *r, uint64_t now) {
+    if (r->radio.phase != GW_STABLE && now >= r->trial_until) {
+        rx_revert(r, GW_FALLBACK);
+    } else if (r->radio.phase == GW_STABLE && !gw_same(r->radio.good,gw_defaults) &&
+               now-r->last_peer_ms >= RADIO_RECOVERY_MS) {
+        r->radio.good = gw_defaults;
+        rx_revert(r, GW_RECOVERY);
+    }
+}
+void gw_receiver_sent(gw_receiver *r, const gw_packet *ack, uint64_t now) {
+    if (ack->kind == GW_PROPOSE && ack->transaction == r->radio_id &&
+        r->radio.phase == GW_STAGED) {
+        r->radio.active = r->target;
+        r->radio.phase = GW_TRIAL;
+        r->trial_until = now + RADIO_TRIAL_MS;
+    }
+}
 static void reply(gw_receiver *r, const gw_packet *p, gw_packet *o, uint8_t kind) {
     memset(o, 0, sizeof(*o));
     o->kind = kind;
@@ -46,6 +68,9 @@ static void begin_session(gw_receiver *r, uint64_t session) {
     r->on_id = 0;
     r->modbus_id = 0;
     r->clock_id = 0;
+    r->radio_id = 0;
+    /* Keep any existing trial on its original deadline. A HELLO may be
+     * arriving on the trial SF; never switch before transmitting its reply. */
     r->cache.valid = false;
     r->serial_pending = false;
 }
@@ -53,6 +78,7 @@ static void begin_session(gw_receiver *r, uint64_t session) {
 void gw_receiver_init(gw_receiver *r, uint64_t boot) {
     memset(r, 0, sizeof(*r));
     r->boot = boot;
+    r->radio.active = r->radio.good = gw_defaults;
 }
 void gw_receiver_tick(gw_receiver *r, uint64_t now) {
     if (r->on && (now >= r->relay_until_ms || now < r->pause_until_ms)) {
@@ -71,10 +97,50 @@ int gw_receiver_request(gw_receiver *r, const gw_packet *p, uint64_t rx_us, gw_p
             begin_session(r, p->session);
         }
         reply(r, p, o, GW_HELLO);
+        gw_pack_report(o->data,&r->radio);
+        o->length = GW_REPORT_SIZE;
         return 1;
     }
     if (p->session != r->session || !p->session || p->receiver_boot != r->boot) {
         return error(r, p, o, 10);
+    }
+    /* Discovery alone doesn't prove that our replies can get through. */
+    r->last_peer_ms = now;
+    if (p->kind == GW_RADIO_STATUS && !p->length) {
+        reply(r,p,o,p->kind);
+        gw_pack_report(o->data,&r->radio);
+        o->length = GW_REPORT_SIZE;
+        return 1;
+    }
+    if (p->kind >= GW_PROPOSE && p->kind <= GW_COMMIT) {
+        gw_profile v;
+        if (!p->transaction || p->length != 2 || !gw_unpack_profile(p->data,&v) ||
+            (r->radio.phase != GW_STABLE && now >= r->trial_until))
+            return error(r,p,o,3);
+        if (p->kind == GW_PROPOSE && p->transaction > r->radio_id && r->radio.phase == GW_STABLE) {
+            r->radio_id = p->transaction;
+            r->target = v;
+            r->radio.phase = GW_STAGED;
+            r->trial_until = now + RADIO_TRIAL_MS;
+        } else if (p->transaction != r->radio_id || !gw_same(v,r->target)) {
+            return error(r,p,o,3);
+        } else if (p->kind == GW_PROBE &&
+                   (r->radio.phase == GW_TRIAL || r->radio.phase == GW_PROBED)) {
+            r->radio.phase = GW_PROBED;
+        } else if (p->kind == GW_COMMIT && r->radio.phase == GW_PROBED) {
+            /* Only the sender that received our new-profile probe reply sends COMMIT. */
+            r->radio.good = r->radio.active;
+            r->radio.phase = GW_STABLE;
+            r->radio.event = GW_CONFIRMED;
+        } else if (!(p->kind == GW_COMMIT && r->radio.phase == GW_STABLE &&
+                     r->radio.event == GW_CONFIRMED && gw_same(v,r->radio.good))) {
+            return error(r,p,o,3);
+        }
+        reply(r,p,o,p->kind);
+        gw_pack_profile(o->data,v);
+        gw_pack_report(o->data+2,&r->radio);
+        o->length = 2 + GW_REPORT_SIZE;
+        return 1;
     }
     if (p->kind == GW_ON && p->length == 0) {
         /* Only a fresh ON newer than the last control command can renew the

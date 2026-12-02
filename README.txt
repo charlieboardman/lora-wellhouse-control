@@ -104,6 +104,7 @@ the command itself can change whatever behavior the addressed device permits.
   firmware/gateway/protocol.h   Radio encoding, CRC, packet/cache limits, RTU checks
   firmware/gateway/radio.c      Shared SX1262 driver and airtime calculation
   firmware/gateway/radio.h      Driver interface and board-provided hardware hooks
+  firmware/gateway/radio_config.h  Radio profiles, wire reports and flash record codec
   firmware/gateway/clock.h      UTC offset from a monotonic clock
   firmware/gateway/frontend.h   Modbus TCP framing, HTTP routing, daily sync helper
 
@@ -201,9 +202,9 @@ Most operational settings are in firmware/config.h:
   RS-485                         9600 baud, 8 data bits, odd parity, 1 stop bit
   Serial response deadline       1 second
   Serial end-of-response gap     20 milliseconds
-  Radio                          915 MHz, SF12, BW500, CR4/8, LDRO disabled
+  Radio                          915 MHz, SF12 default (7..12), fixed BW500 / CR4/8
   Radio preamble / sync word     8 symbols / 0x1424
-  Transmit power                 +22 dBm
+  Transmit power                 +22 dBm default (-9..+22 independently on each board)
   Watchdog                       8 seconds on each board
 
 SERIAL_PARITY uses 0=none, 1=odd, 2=even; SERIAL_STOP_BITS uses 1 or 2. All bus
@@ -440,9 +441,10 @@ An existing correctly sized backup is reused; this is not a new snapshot on ever
 flash. Preserve it if you need the original firmware. The backup directory is
 ignored by Git and is not an automatic rollback mechanism.
 
-Both boards must run the compatible protocol. Update them as a pair when changing
-protocol encoding. A successful upload does not establish that wiring or pump
-behavior is correct.
+Reflash both boards together with the same link ID. The runtime-radio firmware
+uses wire version 2 (new messages and HELLO reply); version 1 boards reject its
+packets, including pump commands. A successful upload does not establish that
+wiring or pump behavior is correct.
 
 
 5. Pump behavior and HTTP interface
@@ -468,12 +470,16 @@ HTTP API
 
 The Pico listens on port 80. Requests have no body. Opening http://wellhouse-modbus-bridge.local/
 in a browser serves a small built-in page showing live pump/link status,
-pause/resume buttons, and a raw Modbus command sender.
+pause/resume buttons, radio settings, and a raw Modbus command sender.
 
   GET  /                         Built-in status and Modbus command page
   POST /pump/pause               Pause for one hour
   POST /pump/resume              End the pause early
   GET  /pump/status              Read local state and last observed receiver state
+  GET  /radio/status             Read the "radio" object also included in /pump/status
+  POST /radio/sender-power?value=N    Try local TX power (-9..22 dBm)
+  POST /radio/receiver-power?value=N  Negotiate receiver TX power (-9..22 dBm)
+  POST /radio/sf?value=N              Negotiate a common spreading factor (7..12)
   GET  /modbus/last-result       Read metadata for the last completed gateway operation
   POST /modbus/send?pdu=<hex>    Queue a raw Modbus PDU (unit + func + data) over LoRa
 
@@ -483,6 +489,17 @@ Examples, replacing PICO_IP with the DHCP address:
   curl --max-time 125 -X POST http://PICO_IP/pump/resume
   curl http://PICO_IP/pump/status
   curl http://PICO_IP/modbus/last-result
+  curl -X POST 'http://PICO_IP/radio/receiver-power?value=18'
+  curl http://PICO_IP/radio/status
+
+In the LoRa radio panel, adjust one value and press its Apply button. A 202
+means accepted for trial, not confirmed. Watch the pending target, time left,
+and last event. The Pico tries its own TX power locally between exchanges;
+receiver power and SF go through the handshake in section 7. A failed trial
+rolls back after about 60 seconds. Signed decimal integers only: invalid or
+out-of-range values return 400 (never clamped); 503 means another change is
+pending or the receiver is not ready for negotiation. Only confirmed changes
+survive reboot. Five minutes of lost contact restores compiled defaults.
 
 Pause immediately suppresses ON at the sender and schedules a priority receiver
 command. The receiver opens the relay when it receives that command. It cannot
@@ -524,6 +541,14 @@ Status fields
   receiver_clock_synced           Whether a receiver clock correction was acknowledged
   receiver_clock_sync_age_ms      Age of that acknowledged correction
   queued                         Waiting Modbus jobs, excluding the active job
+  radio.sender                   Active sf/dbm and known-good good_sf/good_dbm
+  radio.receiver                 Last reported sf/dbm, good_sf/good_dbm, state,
+                                 event and age_ms; null until observed
+  radio.state / target           Trial phase and candidate side/sf/dbm (null if idle)
+  radio.remaining_ms             Time until this trial expires (zero if idle)
+  radio.event                    Last local outcome: none, confirmed, fallback, defaults
+  radio.last_confirmed_ms        Sender uptime at last confirmation; zero if none
+  radio.last_fallback_ms         Sender uptime at last rollback/recovery; zero if none
 
 Receiver fields are observations, not live polling or physical feedback. In
 particular, a reported ON can have expired since its acknowledgment. Initial zero
@@ -632,7 +657,7 @@ to know response size in advance.
 
 The sender scheduler first establishes a receiver session with HELLO. Once
 connected, its selection order is pending pump control, pending ON, a saved
-retry, clock correction/sync, then active or queued Modbus work. A control retry
+retry, due radio negotiation/status, clock correction/sync, then active or queued Modbus work. A control retry
 uses the saved-retry path, allowing a pending ON to run first. New Modbus jobs
 are FIFO. ON is a coalesced flag, not an ever-growing list of missed heartbeats.
 Opening the float or pausing clears a waiting ON.
@@ -640,19 +665,83 @@ Opening the float or pausing clears a waiting ON.
 Radio timing
 ~~~~~~~~~~~~
 
-At the configured modulation, a full 255-byte packet takes about 2.98 seconds
-one way. Small packets take less time. The driver polls transmission completion;
-it does not sleep for the full packet airtime.
+At fixed BW500, symbol time is 2 * 2^SF microseconds. The driver compares this
+with 16380 us on every configuration; even SF12 is only 8192 us, so LDRO is off
+throughout the supported range. Sync reply timestamps use actual SF and packet
+length. With explicit header, CRC, CR4/8 and preamble 8, airtime is nondecreasing
+with payload length at each SF. At the maximum 255 bytes the bounds in seconds are:
 
-A receiver must start its reply within two seconds of request reception; late
-replies are dropped. The sender allows a 7-second reply window after its own
-TX completes, then a 0.5-second quiet margin. TX has a 4-second radio timeout
-and a 4.5-second software wait limit. These bounds keep a delayed receiver reply
-from colliding with the sender's next exchange.
+   SF7       SF8       SF9       SF10      SF11      SF12
+   0.156736  0.276608  0.487680  0.893440  1.623040  2.983936
 
-An exchange can be retried once using the same transaction identity. Pending pump
+Thus the same SF12 TX timeout (4 s), software TX wait (4.5 s) and guard (0.5 s)
+are safe upper bounds for every allowed setting. The 2 s receiver reply-start
+budget covers processing, including the 1 s serial deadline; it must not shrink
+with SF. Below SF12 the receiver allows 20 ms for the sender to enter RX before
+a short reply. The 7 s reply window exceeds 2 s + 4.5 s, including the longest
+permitted late reply. Fault quiet windows use these same worst-case bounds.
+The driver polls for TX completion; it does not delay for the maximum airtime.
+
+Normal pump, sync and Modbus exchanges can be retried once using the same transaction identity. Pending pump
 traffic can precede that retry. After repeated failure the sender re-handshakes.
 Fault paths reserve quiet time for a potentially still-running exchange.
+
+Changing a live radio link
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Receiver power and SF use one transaction bound to the current sender session
+and receiver boot. It does not evict a cached Modbus result. Pump control/ON
+still run first between exchanges.
+
+  1. PROPOSE carries the candidate receiver profile (SF, TX dBm encoded as
+     dBm+9). The receiver validates both and ACKs on its current profile. Only
+     after actual ACK TX_DONE does it switch; the Pico switches SF only after
+     receiving the matching ACK. The normal quiet margin allows retuning.
+  2. PROBE and its reply must cross the trial link in both directions. Hearing
+     a one-way request or completing a local TX is insufficient.
+  3. COMMIT tells the receiver the Pico heard its probe reply. The receiver
+     now adopts the new known-good profile, and the Pico adopts it on receipt
+     of the matching COMMIT ACK. Retrying the final exchange is idempotent.
+     Local Pico power changes instead require a matching STATUS round trip.
+
+An unheard proposal ACK leaves the Pico on the old SF ("ACK unknown"). Neither
+unrelated traffic nor retries renew the 60 s trial. Each board independently
+rolls back an unconfirmed trial between exchanges, even without a peer or
+wall clock. After timeout the sender rediscovers the receiver; displays show
+its last actual report and age, not an assumption that it has already reverted.
+HELLO and periodic STATUS readbacks keep the UI informed even with no pump or
+Modbus work (normally every 45 s).
+
+No final ACK protocol can give both sides simultaneous knowledge during a
+partition. For example, loss of *all* COMMIT replies or a power failure during
+a save can leave different confirmed profiles. After five minutes without a
+valid peer exchange, a board with non-default settings restores its compiled
+SF and TX power (normally SF12/+22) and discards the saved override. Discovery
+requests alone do not keep a deaf receiver at a weak TX setting. Leave both
+boards powered for this rendezvous; a working but idle link exchanges STATUS.
+
+Only local known-good values (or the recovery defaults) are written, never
+trial targets. Records are versioned, bound to board role and link ID, range-
+checked and CRC-protected. Missing, incompatible or damaged records boot at
+compiled defaults. ESP32 uses one NVS blob; Pico 2 W reserves its last 4 KiB
+sector outside the linker's program region. It programs a page from RAM via
+flash_safe_execute between exchanges. Core 1 remains parked in ROM; the SDK
+masks core 0 interrupts while XIP is unavailable. A future use of core 1 must
+replace the single-core assumption with SDK multicore lockout.
+
+On the 4 MiB Pico 2 W the profile occupies flash offsets 0x3ff000..0x3fffff.
+The sender linker's FLASH region ends at 0x103ff000 (exclusive, XIP address).
+This is a single unpartitioned Pico SDK image: the RP2350 ROM's image-definition
+blocks are in the linked image, not at the end of the chip. The CYW43 Wi-Fi/CLM
+blob is linked read-only data. No sender filesystem or EEPROM uses the sector.
+Picotool converts the ELF to UF2; scripts/upload.py copies that UF2 to BOOTSEL.
+Its flash blocks stop before the reserved sector, so a normal sender upload
+preserves the profile. A chip erase clears it; a changed link ID invalidates it.
+
+The one-time 16 MiB backup is of the ESP32 receiver only. The uploader has no
+full-flash restore step for either board. A manual receiver restore also restores
+NVS as of the snapshot: a pre-feature backup has no profile and the updated
+firmware will start at its compiled defaults.
 
 Identity and duplicate suppression
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -689,7 +778,7 @@ transfers while keeping chip select asserted for the complete radio command.
 
 Core queues, packet buffers and the receiver cache are bounded. SDK/network drivers
 have their own bounded pools and initialization allocations. Normal operation
-writes no recurring application state to flash. Both boards have watchdogs and
+writes no periodic application state to flash. Both boards have watchdogs and
 bounded radio initialization retries. Radio configuration refreshes hourly outside
 exchanges; the receiver also waits until its relay is OFF.
 
@@ -755,6 +844,9 @@ The test command requires no attached hardware and does not flash devices.
                            parsing and midnight-sync detection
   radio_test.cpp           Actual driver with fake SPI: maximum packets, airtime,
                            nonblocking polls, CRC rejection and BUSY timeout
+  radio_config_test.cpp    Radio negotiation, lost replies, independent fallback,
+                           persistence/CRC, range checks, recovery and HTTP controls
+  status_test.py           Parse actual status JSON before and during a trial
   upload_test.py           Upload identity, backup and artifact safeguards
   interop_host.cpp         Production gateway engines with a simulated RS-485 bus
   interop_test.py          Real PyModbus over loopback TCP to that host simulation

@@ -6,7 +6,7 @@
 #include "../config.h"
 
 /* Explicit byte encoding: independent of CPU alignment and byte order. */
-#define GW_VERSION 1u
+#define GW_VERSION 2u
 #define GW_HEADER_SIZE 32u
 #define GW_PACKET_MAX 255u
 #define GW_DATA_MAX (GW_PACKET_MAX-GW_HEADER_SIZE)
@@ -14,7 +14,8 @@
 #define GW_QUEUE_SIZE 8u
 
 enum gw_kind { GW_HELLO=1, GW_REQUEST, GW_RESULT, GW_READY, GW_FETCH,
-    GW_PIECE, GW_ON, GW_PAUSE, GW_RESUME, GW_SYNC, GW_CORRECTION, GW_ERROR };
+    GW_PIECE, GW_ON, GW_PAUSE, GW_RESUME, GW_SYNC, GW_CORRECTION, GW_ERROR,
+    GW_RADIO_STATUS, GW_PROPOSE, GW_PROBE, GW_COMMIT };
 typedef struct {
     uint8_t kind, piece;
     uint64_t session, receiver_boot;
@@ -29,7 +30,7 @@ static inline uint64_t gw_get64(const uint8_t *p) {
     uint64_t v=0;for(unsigned i=0;i<8;i++) v=(v<<8)|p[i];return v;
 }
 static inline size_t gw_encode(const gw_packet *p,uint8_t out[GW_PACKET_MAX]) {
-    if(p->length>GW_DATA_MAX || p->kind<GW_HELLO || p->kind>GW_ERROR)return 0;
+    if(p->length>GW_DATA_MAX || p->kind<GW_HELLO || p->kind>GW_COMMIT)return 0;
     out[0]='W';out[1]=GW_VERSION;out[2]=p->kind;out[3]=p->piece;
     gw_put64(out+4,p->session);gw_put64(out+12,p->receiver_boot);
     for(unsigned i=0;i<4;i++)out[20+i]=(uint8_t)(p->transaction>>(24-8*i));
@@ -38,7 +39,7 @@ static inline size_t gw_encode(const gw_packet *p,uint8_t out[GW_PACKET_MAX]) {
 }
 static inline bool gw_decode(gw_packet *p,const uint8_t *in,size_t n) {
     if(n<GW_HEADER_SIZE || n>GW_PACKET_MAX || in[0]!='W' || in[1]!=GW_VERSION ||
-       in[2]<GW_HELLO || in[2]>GW_ERROR || gw_get64(in+24)!=GW_LINK_ID)return false;
+       in[2]<GW_HELLO || in[2]>GW_COMMIT || gw_get64(in+24)!=GW_LINK_ID)return false;
     p->kind=in[2];p->piece=in[3];p->session=gw_get64(in+4);p->receiver_boot=gw_get64(in+12);
     p->transaction=0;for(unsigned i=0;i<4;i++)p->transaction=(p->transaction<<8)|in[20+i];
     p->length=n-GW_HEADER_SIZE;memcpy(p->data,in+GW_HEADER_SIZE,p->length);return true;
